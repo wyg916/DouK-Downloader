@@ -1,0 +1,58 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyd
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+.venv/
+venv/
+
+# IDE / OS
+.idea/
+.vscode/
+.run/
+.DS_Store
+Thumbs.db
+*.lnk
+
+# Local credentials and configuration
+.env
+.env.*
+!.env.example
+config_simple.yml
+cookies.txt
+settings.json
+*.cookie
+*.cookies
+*.pem
+*.key
+
+# Runtime data and downloads
+Volume/
+Download/
+Bilibili/
+downloads/
+*.db
+*.sqlite
+*.sqlite3
+*.log
+*.part
+
+# Local release bundles
+release/
+
+# Legacy upstream documentation is kept locally. Only sanitized UI images are
+# published in this repository.
+docs/*
+!docs/images/
+!docs/images/*.png
+
+# Legacy localized/source README not maintained by this fork
+README_EN.md
+
+# Legacy GitHub automation and issue templates are not published until they
+# have been reviewed for this fork.
+.github/
