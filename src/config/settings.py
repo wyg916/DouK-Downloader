@@ -1,11 +1,14 @@
+from contextlib import contextmanager
 from json import dump, load
 from json.decoder import JSONDecodeError
+from os import fsync, replace
 from platform import system
 from shutil import move
+from tempfile import NamedTemporaryFile
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
-from ..custom import USERAGENT
+from ..custom import IMPERSONATE, USERAGENT
 from ..translation import _
 
 if TYPE_CHECKING:
@@ -92,27 +95,29 @@ class Settings:
         "douyin_platform": True,
         "tiktok_platform": True,
         "browser_info": {
+            "impersonate": IMPERSONATE,
             "User-Agent": USERAGENT,
-            "pc_libra_divert": "Windows",
+            "pc_libra_divert": "Mac",
             "browser_language": "zh-CN",
-            "browser_platform": "Win32",
+            "browser_platform": "MacIntel",
             "browser_name": "Chrome",
-            "browser_version": "139.0.0.0",
+            "browser_version": "146.0.0.0",
             "engine_name": "Blink",
-            "engine_version": "139.0.0.0",
-            "os_name": "Windows",
-            "os_version": "10",
+            "engine_version": "146.0.0.0",
+            "os_name": "Mac OS",
+            "os_version": "10.15.7",
             "webid": "",
         },
         "browser_info_tiktok": {
+            "impersonate": IMPERSONATE,
             "User-Agent": USERAGENT,
             "app_language": "zh-Hans",
             "browser_language": "zh-CN",
             "browser_name": "Mozilla",
-            "browser_platform": "Win32",
-            "browser_version": "5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/139.0.0.0 Safari/537.36",
+            "browser_platform": "MacIntel",
+            "browser_version": "5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36",
             "language": "zh-Hans",
-            "os": "windows",
+            "os": "mac",
             "priority_region": "CN",
             "region": "US",
             "tz_name": "Asia/Shanghai",
@@ -167,8 +172,7 @@ class Settings:
         self.compatible()
         try:
             if self.path.exists():
-                with self.path.open("r", encoding=self.encode) as f:
-                    return self.__check(load(f))
+                return self.__check(self.read_file(self.path))
             return self.__create()  # 生成的默认配置文件必须设置 cookie 才可以正常运行
         except JSONDecodeError:
             self.console.error(
@@ -179,6 +183,16 @@ class Settings:
     def __check(self, data: dict) -> dict:
         data = self.__compatible_with_old_settings(data)
         update = False
+        for key in ("browser_info", "browser_info_tiktok"):
+            browser_info = data.get(key)
+            if isinstance(browser_info, dict) and "impersonate" not in browser_info:
+                preserved = {
+                    item: browser_info.get(item, "") for item in ("webid", "device_id")
+                }
+                data[key] = self.default[key].copy() | {
+                    item: value for item, value in preserved.items() if value
+                }
+                update = True
         for i, j in self.default.items():
             if i not in data:
                 data[i] = j
@@ -194,13 +208,35 @@ class Settings:
 
     def update(self, settings: dict | SimpleNamespace):
         """更新配置文件"""
-        with self.path.open("w", encoding=self.encode) as f:
-            dump(
-                settings if isinstance(settings, dict) else vars(settings),
-                f,
-                indent=4,
-                ensure_ascii=False,
-            )
+        with self.stage(settings) as staged:
+            self.publish(staged)
+
+    def read_file(self, path):
+        with path.open("r", encoding=self.encode) as file:
+            return load(file)
+
+    @contextmanager
+    def stage(self, settings: dict | SimpleNamespace):
+        staged = None
+        try:
+            with NamedTemporaryFile(
+                mode="w", encoding=self.encode, dir=self.root, suffix=".tmp", delete=False
+            ) as f:
+                staged = self.root / f.name
+                dump(
+                    settings if isinstance(settings, dict) else vars(settings),
+                    f,
+                    indent=4,
+                    ensure_ascii=False,
+                )
+                f.flush()
+                fsync(f.fileno())
+            yield staged
+        finally:
+            if staged is not None:
+                staged.unlink(missing_ok=True)
+    def publish(self, staged):
+        replace(staged, self.path)
         self.console.info(
             _("保存配置成功！"),
         )

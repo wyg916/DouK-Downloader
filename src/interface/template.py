@@ -1,8 +1,8 @@
 from time import time
 from typing import TYPE_CHECKING, Callable, Coroutine, Type, Union
-from urllib.parse import quote, urlencode
+from urllib.parse import quote, urlencode, urlsplit
 
-from httpx import AsyncClient, get, post
+from curl_cffi.requests import AsyncSession
 from rich.progress import (
     BarColumn,
     Progress,
@@ -11,12 +11,15 @@ from rich.progress import (
 )
 
 from ..custom import PROGRESS, USERAGENT, wait
+from ..encrypt.websign import sign_if_required
 from ..tools import DownloaderError, FakeProgress, Retry, capture_error_request
+from ..tools.http_privacy import redact_headers as _redact_headers
 from ..translation import _
 
 if TYPE_CHECKING:
     from ..config import Parameter
     from ..testers import Params
+
 
 __all__ = [
     "API",
@@ -80,7 +83,7 @@ class API:
         self.max_retry = params.max_retry
         self.timeout = params.timeout
         self.cookie = cookie
-        self.client: AsyncClient = params.client
+        self.client: AsyncSession = params.api_client
         self.pages = 99999
         self.cursor = 0
         self.response = []
@@ -253,6 +256,7 @@ class API:
         params = self.deal_url_params(
             params,
             encryption,
+            url=url,
         )
         match (method, bool(self.proxy)):
             case ("GET", False):
@@ -337,13 +341,9 @@ class API:
             headers,
             **kwargs,
         )
-        response = get(
+        response = await self.client.get(
             f"{url}?{params}",
             headers=headers,
-            proxy=self.proxy,
-            follow_redirects=True,
-            verify=False,
-            timeout=self.timeout,
             **kwargs,
         )
         return await self.__return_response(response)
@@ -380,22 +380,20 @@ class API:
             headers,
             **kwargs,
         )
-        response = post(
+        response = await self.client.post(
             f"{url}?{params}",
             data=data,
             headers=headers,
-            proxy=self.proxy,
-            follow_redirects=True,
-            verify=False,
-            timeout=self.timeout,
             **kwargs,
         )
         return await self.__return_response(response)
 
     async def __return_response(self, response):
-        self.log.info(f"Response URL: {response.url}", False)
+        parsed_url = urlsplit(str(response.url))
+        safe_url = f"{parsed_url.scheme}://{parsed_url.netloc}{parsed_url.path}"
+        self.log.info(f"Response URL: {safe_url}", False)
         self.log.info(f"Response Code: {response.status_code}", False)
-        self.log.info(f"Response Headers: {dict(response.headers)}", False)
+        self.log.info(f"Response Headers: {_redact_headers(response.headers)}", False)
         # 记录请求体数据会导致日志文件体积过大，仅在必要时记录
         # self.log.info(f"Response Content: {response.content}", False)
         response.raise_for_status()
@@ -414,10 +412,11 @@ class API:
         **kwargs,
     ):
         self.log.info(f"URL: {url}", False)
-        self.log.info(f"Params: {params}", False)
+        param_names = [part.partition("=")[0] for part in (params or "").split("&")]
+        self.log.info(f"Params: {param_names}", False)
         self.log.info(f"Data: {data}", False)
-        # 请求头脱敏处理，不记录 Cookie
-        desensitize = {k: v for k, v in headers.items() if k != "Cookie"}
+        # 请求头脱敏处理，不记录认证信息或设备标识
+        desensitize = _redact_headers(headers)
         self.log.info(f"Headers: {desensitize}", False)
         self.log.info(f"Other: {kwargs}", False)
 
@@ -425,6 +424,7 @@ class API:
         self,
         params: dict,
         method="GET",
+        url="",
         **kwargs,
     ) -> str:
         if params:
@@ -433,7 +433,7 @@ class API:
                 quote_via=quote,
             )
             params += f"&a_bogus={self.ab.get_value(params, method)}"
-            return params
+            return sign_if_required(url, params)
         return ""
 
     def summary_works(
@@ -542,7 +542,7 @@ class APITikTok(API):
         self.xg = params.xg
         self.headers = params.headers_tiktok.copy()
         self.cookie = cookie
-        self.client: AsyncClient = params.client_tiktok
+        self.client: AsyncSession = params.api_client_tiktok
         self.set_temp_cookie(cookie)
 
     async def request_data(

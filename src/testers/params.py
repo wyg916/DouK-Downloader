@@ -10,7 +10,7 @@ from src.custom import (
 )
 from src.encrypt import ABogus, XBogus
 from src.testers.logger import Logger
-from src.tools import Cleaner, create_client
+from src.tools import Cleaner, create_api_client, create_client
 
 
 class Params:
@@ -48,6 +48,8 @@ class Params:
             timeout=self.timeout,
             proxy="http://127.0.0.1:10808",
         )
+        self.api_client = create_api_client(timeout=self.timeout)
+        self.api_client_tiktok = create_api_client(timeout=self.timeout)
 
     def create_ini(self):
         self.config["dy"] = {
@@ -96,6 +98,8 @@ class Params:
     async def __aexit__(self, exc_type, exc_val, exc_tb):
         await self.client.aclose()
         await self.client_tiktok.aclose()
+        await self.api_client.close()
+        await self.api_client_tiktok.close()
 
 
 async def test():

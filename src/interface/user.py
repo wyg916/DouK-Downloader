@@ -54,16 +54,15 @@ class User(API):
         *args,
         **kwargs,
     ):
-        try:
-            if not (d := data_dict[data_key]):
-                self.log.warning(error_text)
-            else:
-                self.response = d
-        except KeyError:
-            self.log.error(
-                _("数据解析失败，请告知作者处理: {data}").format(data=data_dict)
-            )
-            self.finished = True
+        user = data_dict.get(data_key)
+        if data_dict.get("status_code", 0) == 0 and isinstance(user, dict) and user:
+            uid = str(user.get("uid") or "")
+            if uid.isascii() and uid.isdecimal() and uid.lstrip("0"):
+                self.response = user
+                return
+        if error_text:
+            self.log.warning(error_text)
+        self.finished = True
 
     def generate_params(
         self,

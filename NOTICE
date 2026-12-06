@@ -1,0 +1,12 @@
+DouK-Downloader is based on TikTokDownloader by JoeanAmier and contributors.
+https://github.com/JoeanAmier/TikTokDownloader
+
+The WebSign implementation in src/encrypt/websign.py was adapted from
+Douyin_TikTok_Download_API.
+
+Copyright 2021-2026 Evil0ctal and contributors
+https://github.com/Evil0ctal/Douyin_TikTok_Download_API
+
+The upstream component is licensed under the Apache License, Version 2.0.
+Its license text is included in licenses/Apache-2.0.txt. The combined
+DouK-Downloader distribution remains under GNU GPL v3.0, as set out in LICENSE.

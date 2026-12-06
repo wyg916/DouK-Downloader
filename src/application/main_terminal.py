@@ -861,8 +861,9 @@ class TikTok:
         mix_title: str = "",
         collect_id: str = "",
         collect_name: str = "",
+        identify_works: bool = False,
     ):
-        await self.downloader.run(
+        return await self.downloader.run(
             data,
             type_,
             tiktok,
@@ -874,6 +875,7 @@ class TikTok:
             mix_title=mix_title,
             collect_id=collect_id,
             collect_name=collect_name,
+            identify_works=identify_works,
         )
 
     async def detail_interactive(
@@ -1998,14 +2000,17 @@ class TikTok:
         model: "BaseModel",
         source=False,
     ):
-        data = await Search(
+        data, _issue = await self.collect_search_data(model, source=source)
+        return data
+
+    async def collect_search_data(self, model: "BaseModel", source=False):
+        search = Search(
             self.parameter,
             **model.model_dump(),
-        ).run()
-        if len(data) != 1 and not any(data):
-            return None
+        )
+        data = await search.run()
         if source or not any(data):
-            return data
+            return data or None, search.issue
         root, params, logger = self.record.run(
             self.parameter,
             type_=Search.search_data_field[model.channel],
@@ -2021,7 +2026,7 @@ class TikTok:
                 tab=model.channel,
             )
             self.logger.info(_("搜索数据已保存至 {name}").format(name=name))
-        return search_data
+        return search_data, search.issue
 
     @check_storage_format
     async def hot_interactive(

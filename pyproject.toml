@@ -1,7 +1,7 @@
 [project]
 name = "DouK-Downloader"
-version = "5.8"
-description = "面向抖音、TikTok 与哔哩哔哩的图形化素材下载和数据采集工具"
+version = "5.8.1"
+description = "抖音与哔哩哔哩桌面素材下载器，兼提供抖音、TikTok 终端采集功能"
 authors = [
     { name = "wyg916" },
 ]
@@ -13,14 +13,16 @@ dependencies = [
     "aiosqlite>=0.21.0",
     "curl-cffi>=0.15.0",
     "emoji>=2.14.1",
-    "fastapi>=0.120.3",
+    "fastapi>=0.165.2",
     "gmssl>=3.2.2",
     "httpx[socks]>=0.28.1",
     "imageio-ffmpeg>=0.6.0",
-    "lxml>=5.3.1",
+    "lxml>=6.2.1",
     "openpyxl>=3.1.5",
+    "playwright>=1.57.0",
     "pydantic>=2.10.6",
     "pyperclip>=1.9.0",
+    "qrcode>=8.2",
     "rich>=13.9.4",
     "rookiepy>=0.5.6",
     "uvicorn>=0.34.0",

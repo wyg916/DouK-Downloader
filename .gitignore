@@ -24,11 +24,15 @@ Thumbs.db
 !.env.example
 config_simple.yml
 cookies.txt
+cookies.json
+cookies.pkl
+test_cookie.ini
 settings.json
 *.cookie
 *.cookies
 *.pem
 *.key
+.codex-private/
 
 # Runtime data and downloads
 Volume/
@@ -40,6 +44,7 @@ downloads/
 *.sqlite3
 *.log
 *.part
+py_files.txt
 
 # Local release bundles
 release/

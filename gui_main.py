@@ -1,6 +1,7 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 import asyncio
+import json
 import os
 import re
 import shutil
@@ -8,8 +9,10 @@ import subprocess
 import sys
 import threading
 import tkinter as tk
-import traceback
+from contextlib import asynccontextmanager
 from pathlib import Path
+from queue import Empty, SimpleQueue
+from tempfile import TemporaryDirectory
 from tkinter import filedialog, messagebox, ttk
 from typing import Any, Iterable
 from urllib.parse import urlsplit
@@ -19,6 +22,15 @@ from src.application.main_terminal import TikTok
 from src.config import Settings
 from src.custom import PROJECT_ROOT
 from src.downloader import BilibiliDownloader
+from src.downloader.download import DownloadOutcome
+from src.gui_edition.account_batch import (
+    AccountPreview,
+    BatchSelection,
+    StopReason,
+    parse_limit,
+    preview_homepage,
+)
+from src.interface.douyin_session import SessionState, verify_configured_session
 from src.interface.search import Search as SearchInterface
 from src.tools import ColorfulConsole, GuiConsole, beautify_string
 
@@ -48,8 +60,23 @@ class DouKGuiApp:
     def __init__(self, root_tk: tk.Tk) -> None:
         self.root = root_tk
         self.root.title("DouK Downloader")
-        self.root.geometry("1280x900")
-        self.root.minsize(1040, 720)
+        width = min(1180, self.root.winfo_screenwidth() - 44)
+        height = min(780, self.root.winfo_screenheight() - 98)
+        self.root.geometry(f"{width}x{height}")
+        self.root.minsize(670, 500)
+        self.busy = False
+        self.closing = False
+        self.exit_after_login = False
+        self.login_generation = 0
+        self.login_control = None
+        self.preview_cancel = None
+        self.notifications = SimpleQueue()
+        self.layout_path = PROJECT_ROOT / "gui-layout.json"
+        try:
+            layout = json.loads(self.layout_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            layout = {}
+        self.layout = layout if isinstance(layout, dict) else {}
         self.root.configure(background=self.COLORS["background"])
         self._configure_styles()
 
@@ -79,8 +106,9 @@ class DouKGuiApp:
             SearchInterface.douyin_user_type_help
         )
 
-        self.accounts_data: list[tuple[str, str, list[dict[str, Any]]]] = []
-        self.account_check_vars: list[tk.BooleanVar] = []
+        self.accounts_data: list[AccountPreview] = []
+        self.selected_accounts: set[int] = set()
+        self.preview_signature = None
 
         self.path_var = tk.StringVar(value=self.settings_data.get("root", ""))
         self.storage_format_var = tk.StringVar(
@@ -89,11 +117,11 @@ class DouKGuiApp:
         self.login_state_var = tk.StringVar()
         self.status_var = tk.StringVar(value="就绪")
 
-        self.total_var = tk.StringVar(value="0")
-        self.image_var = tk.StringVar(value="0")
-        self.video_var = tk.StringVar(value="0")
-        self.cover_var = tk.StringVar(value="0")
-        self.accounts_count_var = tk.StringVar(value="已识别主页数：0")
+        self.range_var = tk.StringVar(value="前 50 条")
+        self.custom_range_var = tk.StringVar(value="1")
+        self.accounts_count_var = tk.StringVar(value="账号（0）")
+        self.batch_summary = tk.StringVar(value="勾选账号后显示待下载数量")
+        self.preview_label = tk.StringVar(value="作品预览")
         self.download_image_var = tk.BooleanVar(value=True)
         self.download_video_var = tk.BooleanVar(value=True)
         self.download_cover_var = tk.BooleanVar(
@@ -134,8 +162,10 @@ class DouKGuiApp:
         self.single_quality_var = tk.StringVar(value="最佳画质")
         self.single_cover_var = tk.BooleanVar(value=False)
 
-        self._refresh_login_state()
         self._build_ui()
+        self.root.protocol("WM_DELETE_WINDOW", self._close)
+        self.root.after(45, self._dispatch_notifications)
+        self._refresh_login_state()
 
     @staticmethod
     def _reverse_option_map(options: dict[int, str]) -> dict[str, int]:
@@ -404,107 +434,214 @@ class DouKGuiApp:
         )
 
     def _build_ui(self) -> None:
-        header = ttk.Frame(self.root, style="Header.TFrame", padding=(24, 12))
-        header.pack(fill="x")
-        brand = ttk.Frame(header, style="Header.TFrame")
-        brand.pack(side="left")
+        toolbar = ttk.Frame(self.root, style="Header.TFrame", padding=(12, 4))
+        toolbar.pack(fill="x")
+        ttk.Label(toolbar, text="DouK Downloader", style="HeaderTitle.TLabel").pack(
+            side="left"
+        )
+        self.login_button = ttk.Button(
+            toolbar, text="登录 / 更新抖音", command=self._on_login_clicked
+        )
+        self.login_button.pack(side="right")
         ttk.Label(
-            brand,
-            text="DouK Downloader",
-            style="HeaderTitle.TLabel",
-        ).pack(anchor="w")
-        ttk.Label(
-            brand,
-            text="抖音 · TikTok · 哔哩哔哩素材采集与下载",
-            style="HeaderSubtitle.TLabel",
-        ).pack(anchor="w", pady=(2, 0))
-        ttk.Label(
-            header,
-            textvariable=self.login_state_var,
-            style="HeaderStatus.TLabel",
-        ).pack(side="right", padx=(12, 0))
+            toolbar, textvariable=self.login_state_var, style="HeaderStatus.TLabel"
+        ).pack(side="right", padx=(8, 6))
 
-        path_frame = ttk.LabelFrame(self.root, text="工作区设置")
-        path_frame.pack(fill="x", padx=20, pady=(12, 10))
+        path_frame = ttk.Frame(self.root, padding=(8, 4))
+        path_frame.pack(fill="x", padx=8, pady=(3, 4))
         self._build_path_frame(path_frame)
 
-        workspace = ttk.Panedwindow(self.root, orient=tk.VERTICAL)
-
-        notebook = ttk.Notebook(workspace)
-
-        single_tab = ttk.Frame(notebook)
-        account_tab = ttk.Frame(notebook)
-        search_tab = ttk.Frame(notebook)
-        comment_tab = ttk.Frame(notebook)
-        user_tab = ttk.Frame(notebook)
-        notebook.add(single_tab, text="  ↓  单个素材  ")
-        notebook.add(account_tab, text="  ▦  主页批量  ")
-        notebook.add(search_tab, text="  ⌕  搜索采集  ")
-        notebook.add(comment_tab, text="  ☵  评论采集  ")
-        notebook.add(user_tab, text="  ◎  账号信息  ")
-
-        self._build_single_tab(single_tab)
-        self._build_account_tab(account_tab)
-        self._build_search_tab(search_tab)
-        self._build_comment_tab(comment_tab)
-        self._build_user_tab(user_tab)
-
-        log_frame = ttk.LabelFrame(workspace, text="运行日志")
-        log_header = ttk.Frame(log_frame, style="Surface.TFrame")
-        log_header.pack(fill="x")
+        self.login_controls = ttk.Frame(self.root, padding=(8, 2))
+        self.login_message = tk.StringVar()
         ttk.Label(
-            log_header,
-            text="实时查看任务进度与异常信息",
-            style="SurfaceMuted.TLabel",
-        ).pack(side="left")
-        ttk.Button(
-            log_header,
-            text="清空",
-            style="Ghost.TButton",
-            command=self._clear_log,
-        ).pack(
-            side="right", padx=5, pady=2
+            self.login_controls, textvariable=self.login_message, wraplength=475
+        ).pack(side="left", fill="x", expand=True)
+        self.login_cancel_button = ttk.Button(
+            self.login_controls, text="取消登录", command=self._cancel_login
         )
-        log_body = ttk.Frame(log_frame, style="Surface.TFrame")
-        log_body.pack(fill="both", expand=True, pady=(6, 0))
-        self.log_text = tk.Text(log_body, height=4, wrap="word")
-        log_scrollbar = ttk.Scrollbar(
-            log_body,
-            orient="vertical",
-            command=self.log_text.yview,
+        self.login_cancel_button.pack(side="right")
+        self.login_check_button = ttk.Button(
+            self.login_controls, text="我已完成，重新检查", command=self._recheck_login
         )
-        self.log_text.configure(yscrollcommand=log_scrollbar.set)
-        self.log_text.pack(side="left", fill="both", expand=True)
-        log_scrollbar.pack(side="right", fill="y")
+        self.login_check_button.pack(side="right", padx=5)
 
-        workspace.add(notebook, weight=5)
-        workspace.add(log_frame, weight=1)
-
-        status_frame = ttk.Frame(
+        self.workspace = tk.PanedWindow(
             self.root,
-            style="Status.TFrame",
-            padding=(20, 7),
+            orient=tk.VERTICAL,
+            sashwidth=10,
+            sashrelief="raised",
+            showhandle=True,
+            handlesize=9,
+            sashcursor="sb_v_double_arrow",
+            bg="#8A9BBA",
+            bd=0,
+            opaqueresize=True,
         )
-        status_frame.pack(fill="x", side="bottom")
-        ttk.Label(
-            status_frame,
-            text="●",
-            style="StatusDot.TLabel",
-        ).pack(side="left")
-        ttk.Label(
-            status_frame,
-            textvariable=self.status_var,
-            style="Status.TLabel",
-            anchor="w",
-        ).pack(
-            fill="x",
-            side="left",
-            padx=(7, 0),
-        )
-        workspace.pack(fill="both", expand=True, padx=20, pady=(0, 8))
+        self.notebook = ttk.Notebook(self.workspace)
+        for label, build in (
+            ("单个素材", self._build_single_tab),
+            ("主页批量", self._build_account_tab),
+            ("搜索采集", self._build_search_tab),
+            ("评论采集", self._build_comment_tab),
+            ("账号信息", self._build_user_tab),
+        ):
+            tab = ttk.Frame(self.notebook)
+            self.notebook.add(tab, text=label)
+            build(tab if label == "主页批量" else self._scrollable_tab(tab))
+            if label == "主页批量":
+                self.notebook.select(tab)
 
+        self.log_frame = ttk.Frame(self.workspace, padding=(5, 0, 5, 4))
+        log_header = ttk.Frame(self.log_frame)
+        log_header.pack(fill="x")
+        ttk.Label(log_header, text="运行日志", style="CardTitle.TLabel").pack(
+            side="left"
+        )
+        for label, command in (
+            ("清空", self._clear_log),
+            ("回到最新", lambda: self.log_text.see(tk.END)),
+            ("复制日志", self._copy_log),
+        ):
+            ttk.Button(
+                log_header, text=label, command=command, style="Compact.Ghost.TButton"
+            ).pack(side="right")
+        self.log_text = self._scrolling_text(self.log_frame, height=4, readonly=True)
+        self.workspace.add(self.notebook, minsize=290, stretch="always")
+        self.workspace.add(self.log_frame, minsize=85, stretch="never")
+        self.workspace.bind("<ButtonRelease-1>", self._remember_layout, add="+")
+
+        footer = ttk.Frame(self.root, style="Status.TFrame", padding=(8, 2))
+        footer.pack(fill="x", side="bottom")
+        self.log_toggle = ttk.Button(
+            footer, command=self._toggle_log, style="Compact.Ghost.TButton"
+        )
+        self.log_toggle.pack(side="right")
+        ttk.Button(
+            footer,
+            text="恢复默认布局",
+            command=self._reset_layout,
+            style="Compact.Ghost.TButton",
+        ).pack(side="right")
+        ttk.Label(
+            footer, textvariable=self.status_var, style="Status.TLabel", anchor="w"
+        ).pack(side="left", fill="x", expand=True, padx=(5, 6))
+        self.workspace.pack(fill="both", expand=True, padx=8, pady=(0, 4))
         self._style_text_widgets(self.root)
         self.log_text.configure(background="#111827", foreground="#DCE7F7")
+        self._set_log_visibility(self.layout.get("log_open", True))
+        self.root.after(150, self._restore_layout)
+
+    def _scrollable_tab(self, parent):
+        canvas = tk.Canvas(parent, bg=self.COLORS["surface"], highlightthickness=0)
+        scroll = ttk.Scrollbar(parent, orient=tk.VERTICAL, command=canvas.yview)
+        scroll.pack(side="right", fill="y")
+        canvas.pack(side="left", fill="both", expand=True)
+        canvas.configure(yscrollcommand=scroll.set)
+        body = ttk.Frame(canvas)
+        window = canvas.create_window((0, 0), window=body, anchor="nw")
+
+        def fit(_event):
+            canvas.itemconfigure(window, width=canvas.winfo_width())
+            canvas.configure(scrollregion=canvas.bbox("all"))
+
+        canvas.bind("<Configure>", fit)
+        body.bind("<Configure>", fit)
+        for widget in (canvas, body):
+            widget.bind("<MouseWheel>", lambda event: self._wheel(canvas, event))
+        return body
+
+    @staticmethod
+    def _wheel(widget, event):
+        widget.yview_scroll(-1 if event.delta > 0 else 1, "units")
+        return "break"
+
+    def _scrolling_text(self, parent, *, height, readonly=False):
+        frame = ttk.Frame(parent)
+        frame.pack(fill="both", expand=True)
+        widget = tk.Text(frame, height=height, width=1, wrap="word")
+        scroll = ttk.Scrollbar(frame, orient=tk.VERTICAL, command=widget.yview)
+        widget.configure(yscrollcommand=scroll.set)
+        widget.pack(side="left", fill="both", expand=True)
+        scroll.pack(side="right", fill="y")
+        if readonly:
+            widget.configure(state="disabled")
+        return widget
+
+    def _set_log_visibility(self, visible):
+        shown = str(self.log_frame) in {str(pane) for pane in self.workspace.panes()}
+        if visible and not shown:
+            self.workspace.add(self.log_frame, minsize=85, stretch="never")
+        elif not visible and shown:
+            self.workspace.forget(self.log_frame)
+        self.layout["log_open"] = bool(visible)
+        self.log_toggle.configure(text="收起日志" if visible else "展开日志")
+
+    def _toggle_log(self):
+        self._set_log_visibility(not self.layout.get("log_open", True))
+        self.root.after_idle(self._restore_layout)
+        self._save_layout()
+
+    def _remember_layout(self, event):
+        pane = event.widget
+        if not pane.identify(event.x, event.y) or len(pane.panes()) < 2:
+            return
+        if pane is self.workspace:
+            _, y = pane.sash_coord(0)
+            self.layout["log_height"] = pane.winfo_height() - y
+        else:
+            x, y = pane.sash_coord(0)
+            vertical = pane.cget("orient") == tk.VERTICAL
+            size = pane.winfo_height() if vertical else pane.winfo_width()
+            self.layout["review_vertical" if vertical else "review_horizontal"] = (
+                y if vertical else x
+            ) / max(size, 1)
+        self._save_layout()
+
+    def _restore_layout(self):
+        if self.layout.get("log_open", True):
+            height = self.workspace.winfo_height()
+            log_height = self.layout.get("log_height", 125)
+            if (
+                isinstance(log_height, (int, float))
+                and 85 <= log_height <= 1000
+                and height > 390
+            ):
+                self.workspace.sash_place(0, 0, max(290, height - log_height))
+        pane = self.review_pane
+        vertical = pane.cget("orient") == tk.VERTICAL
+        key = "review_vertical" if vertical else "review_horizontal"
+        fraction = self.layout.get(key, 0.38)
+        if isinstance(fraction, (int, float)) and 0.15 <= fraction <= 0.85:
+            if vertical:
+                pane.sash_place(0, 0, int(pane.winfo_height() * fraction))
+            else:
+                pane.sash_place(0, int(pane.winfo_width() * fraction), 0)
+
+    def _save_layout(self):
+        try:
+            self.layout_path.write_text(json.dumps(self.layout), encoding="utf-8")
+        except OSError:
+            pass
+
+    def _reset_layout(self):
+        self.layout.clear()
+        self._set_log_visibility(True)
+        self._save_layout()
+        self.root.after_idle(self._restore_layout)
+
+    def _fit_review(self, event):
+        pane = self.review_pane
+        vertical = event.width < 800 and event.height >= 235
+        orient = tk.VERTICAL if vertical else tk.HORIZONTAL
+        if pane.cget("orient") == orient:
+            return
+        pane.configure(
+            orient=orient,
+            sashcursor="sb_v_double_arrow" if vertical else "sb_h_double_arrow",
+        )
+        pane.paneconfigure(self.accounts_frame, minsize=75 if vertical else 300)
+        pane.paneconfigure(self.preview_frame, minsize=95 if vertical else 290)
+        self.root.after_idle(self._restore_layout)
 
     def _style_text_widgets(self, parent: tk.Misc) -> None:
         c = self.COLORS
@@ -538,70 +675,29 @@ class DouKGuiApp:
             style="PageSubtitle.TLabel",
         ).pack(anchor="w", pady=(3, 0))
 
-    def _build_path_frame(self, parent: ttk.LabelFrame) -> None:
-        ttk.Label(parent, text="下载目录", style="CardTitle.TLabel").grid(
-            row=0,
-            column=0,
-            sticky="w",
+    def _build_path_frame(self, parent: ttk.Frame) -> None:
+        ttk.Label(parent, text="下载目录").grid(
+            row=0, column=0, sticky="w", padx=(0, 5)
         )
-        path_entry = ttk.Entry(parent, textvariable=self.path_var)
-        path_entry.grid(
-            row=0,
-            column=1,
-            sticky="we",
-            padx=(16, 8),
-        )
+        entry = ttk.Entry(parent, textvariable=self.path_var, width=1)
+        entry.grid(row=0, column=1, sticky="ew")
+        entry.bind("<FocusIn>", lambda _event: entry.xview_moveto(1))
         ttk.Button(parent, text="选择目录", command=self._select_directory).grid(
-            row=0,
-            column=2,
-            sticky="e",
+            row=0, column=2, padx=(5, 2)
         )
-        ttk.Button(
-            parent,
-            text="打开目录",
-            style="Primary.TButton",
-            command=self._open_download_root,
-        ).grid(row=0, column=3, sticky="e", padx=(8, 0))
-
-        ttk.Label(
-            parent,
-            text="数据格式",
-            style="CardTitle.TLabel",
-        ).grid(row=1, column=0, sticky="w", pady=(10, 0))
-        ttk.Label(
-            parent,
-            text="用于搜索、评论和账号数据导出",
-            style="SurfaceMuted.TLabel",
-        ).grid(row=1, column=2, sticky="w", padx=(10, 0), pady=(10, 0))
-        storage_combo = ttk.Combobox(
+        ttk.Button(parent, text="打开目录", command=self._open_download_root).grid(
+            row=0, column=3, padx=2
+        )
+        ttk.Label(parent, text="导出格式").grid(row=0, column=4, padx=(8, 4))
+        combo = ttk.Combobox(
             parent,
             textvariable=self.storage_format_var,
             values=("xlsx", "csv", "sql"),
             state="readonly",
-            width=12,
+            width=6,
         )
-        storage_combo.grid(
-            row=1,
-            column=1,
-            sticky="w",
-            padx=(16, 8),
-            pady=(10, 0),
-        )
-        storage_combo.bind(
-            "<<ComboboxSelected>>", lambda _event: self._save_basic_settings()
-        )
-
-        ttk.Button(
-            parent,
-            text="登录 / 更新抖音 Cookie",
-            command=self._on_login_clicked,
-        ).grid(
-            row=1,
-            column=3,
-            sticky="e",
-            pady=(10, 0),
-        )
-
+        combo.grid(row=0, column=5)
+        combo.bind("<<ComboboxSelected>>", lambda _event: self._save_basic_settings())
         parent.columnconfigure(1, weight=1)
 
     def _build_single_tab(self, parent: ttk.Frame) -> None:
@@ -676,175 +772,162 @@ class DouKGuiApp:
         self.single_result_text.pack(fill="both", expand=True)
 
     def _build_account_tab(self, parent: ttk.Frame) -> None:
-        padding = {"padx": 10, "pady": 5}
-        self._add_page_header(
-            parent,
-            "主页作品批量下载",
-            "预览账号作品数量，按账号与素材类型精准选择后批量下载。",
+        inputs = ttk.Frame(parent, padding=(8, 6, 8, 2))
+        inputs.pack(fill="x")
+        ttk.Label(inputs, text="抖音主页链接", style="CardTitle.TLabel").pack(
+            side="top", anchor="w"
         )
+        self.url_text = self._scrolling_text(inputs, height=3)
+        self.url_text.bind("<<Modified>>", self._on_homepage_edit)
 
-        url_frame = ttk.LabelFrame(
-            parent,
-            text="抖音账号主页（可粘贴多条链接，每行一条或用空格分隔）",
+        filters = ttk.Frame(parent, padding=(8, 1))
+        filters.pack(fill="x")
+        ttk.Label(filters, text="每个账号采集范围").grid(
+            row=0, column=0, sticky="w", padx=(0, 5)
         )
-        url_frame.pack(fill="x", **padding)
-        ttk.Label(url_frame, text="主页链接:").grid(row=0, column=0, sticky="nw")
-        self.url_text = tk.Text(url_frame, height=2, wrap="none")
-        self.url_text.grid(row=0, column=1, sticky="we", padx=5)
-        self.url_text.bind("<Button-1>", self._on_url_text_click)
-        ttk.Button(
-            url_frame,
+        scope = ttk.Combobox(
+            filters,
+            textvariable=self.range_var,
+            state="readonly",
+            width=10,
+            values=("前 50 条", "前 100 条", "自定义", "全部"),
+        )
+        scope.grid(row=0, column=1, sticky="w")
+        self.custom_range = ttk.Entry(
+            filters, width=7, textvariable=self.custom_range_var
+        )
+        self.custom_range.grid(row=0, column=2, sticky="w", padx=(5, 8))
+        self.custom_range.configure(state="disabled")
+        ttk.Label(
+            filters, text="支持每行一条或粘贴分享文案", style="Muted.TLabel"
+        ).grid(row=0, column=3, columnspan=2, sticky="w")
+        choices = ttk.Frame(filters)
+        choices.grid(row=1, column=0, columnspan=5, sticky="w")
+        for label, var in (
+            ("视频（含实况）", self.download_video_var),
+            ("图集", self.download_image_var),
+            ("封面", self.download_cover_var),
+        ):
+            ttk.Checkbutton(choices, text=label, variable=var).pack(
+                side="left", padx=(0, 5)
+            )
+        ttk.Label(
+            choices, text="仅选封面时采集有封面的作品", style="Muted.TLabel"
+        ).pack(side="left")
+        self.preview_button = ttk.Button(
+            filters,
             text="获取预览",
-            style="Primary.TButton",
             command=self._on_preview_clicked,
-        ).grid(
-            row=0,
-            column=2,
-            sticky="e",
-        )
-        url_frame.columnconfigure(1, weight=1)
-
-        info_frame = ttk.LabelFrame(parent, text="作品统计与下载选项")
-        info_frame.pack(fill="x", **padding)
-        ttk.Label(info_frame, text="总作品数:").grid(row=0, column=0, sticky="w")
-        ttk.Label(
-            info_frame,
-            textvariable=self.total_var,
-            style="MetricValue.TLabel",
-        ).grid(
-            row=0, column=1, sticky="w"
-        )
-        ttk.Label(info_frame, text="图集数量:").grid(row=0, column=2, sticky="w")
-        ttk.Label(
-            info_frame,
-            textvariable=self.image_var,
-            style="MetricValue.TLabel",
-        ).grid(
-            row=0, column=3, sticky="w"
-        )
-        ttk.Label(info_frame, text="视频数量:").grid(row=0, column=4, sticky="w")
-        ttk.Label(
-            info_frame,
-            textvariable=self.video_var,
-            style="MetricValue.TLabel",
-        ).grid(
-            row=0, column=5, sticky="w"
-        )
-        ttk.Label(info_frame, text="封面数量:").grid(row=0, column=6, sticky="w")
-        ttk.Label(
-            info_frame,
-            textvariable=self.cover_var,
-            style="MetricValue.TLabel",
-        ).grid(
-            row=0, column=7, sticky="w"
-        )
-
-        ttk.Checkbutton(
-            info_frame,
-            text="下载图集",
-            variable=self.download_image_var,
-        ).grid(row=1, column=0, columnspan=2, sticky="w", pady=(5, 0))
-        ttk.Checkbutton(
-            info_frame,
-            text="下载视频（含实况）",
-            variable=self.download_video_var,
-        ).grid(row=1, column=2, columnspan=2, sticky="w", pady=(5, 0))
-        ttk.Checkbutton(
-            info_frame,
-            text="下载封面图",
-            variable=self.download_cover_var,
-        ).grid(row=1, column=4, columnspan=2, sticky="w", pady=(5, 0))
-        ttk.Checkbutton(
-            info_frame,
-            text="下载前清空账号文件夹（覆盖之前内容）",
-            variable=self.overwrite_var,
-        ).grid(row=1, column=6, columnspan=2, sticky="w", pady=(5, 0))
-        ttk.Button(
-            info_frame,
-            text="下载所选内容",
             style="Primary.TButton",
+        )
+        self.preview_button.grid(row=0, column=5, rowspan=2, sticky="e", padx=(5, 0))
+        self.preview_cancel_button = ttk.Button(
+            filters,
+            text="取消采集",
+            command=self._cancel_preview,
+            state="disabled",
+            style="Compact.Ghost.TButton",
+        )
+        self.preview_cancel_button.grid(row=0, column=6, rowspan=2, sticky="e")
+        filters.columnconfigure(4, weight=1)
+
+        summary = ttk.Frame(parent, padding=(8, 2))
+        summary.pack(fill="x")
+        ttk.Label(summary, textvariable=self.batch_summary, style="Muted.TLabel").pack(
+            side="left", fill="x", expand=True
+        )
+        self.download_button = ttk.Button(
+            summary,
+            text="下载所选内容",
             command=self._on_download_clicked,
-        ).grid(
-            row=2,
-            column=7,
-            sticky="e",
-            pady=(5, 0),
+            style="Primary.TButton",
+            state="disabled",
         )
-        for i in range(8):
-            info_frame.columnconfigure(i, weight=1)
+        self.download_button.pack(side="right")
+        ttk.Checkbutton(
+            summary, text="清空所选账号发布目录", variable=self.overwrite_var
+        ).pack(side="right", padx=(0, 8))
 
-        review_pane = ttk.Panedwindow(parent, orient=tk.HORIZONTAL)
-        review_pane.pack(fill="both", expand=True, **padding)
+        self.review_pane = tk.PanedWindow(
+            parent,
+            orient=tk.HORIZONTAL,
+            sashwidth=10,
+            sashrelief="raised",
+            showhandle=True,
+            handlesize=9,
+            sashcursor="sb_h_double_arrow",
+            bg="#8A9BBA",
+            bd=0,
+        )
+        self.review_pane.pack(fill="both", expand=True, padx=8, pady=(2, 6))
+        self.review_pane.bind("<Configure>", self._fit_review)
+        self.review_pane.bind("<ButtonRelease-1>", self._remember_layout, add="+")
 
-        accounts_frame = ttk.LabelFrame(
-            review_pane,
-            text="主页链接作品统计与选择",
-        )
-        header = ttk.Frame(accounts_frame)
-        header.pack(fill="x", padx=5)
-        ttk.Label(header, textvariable=self.accounts_count_var).pack(side="left")
+        self.accounts_frame = ttk.Frame(self.review_pane, padding=(3, 2))
+        bar = ttk.Frame(self.accounts_frame)
+        bar.pack(fill="x")
+        ttk.Label(
+            bar, textvariable=self.accounts_count_var, style="CardTitle.TLabel"
+        ).pack(side="left")
         ttk.Button(
-            header,
-            text="全选",
-            style="Compact.Ghost.TButton",
-            command=self._select_all_accounts,
-        ).pack(
-            side="right"
-        )
-        ttk.Button(
-            header,
+            bar,
             text="全不选",
-            style="Compact.Ghost.TButton",
             command=self._deselect_all_accounts,
-        ).pack(side="right", padx=(0, 5))
+            style="Compact.Ghost.TButton",
+        ).pack(side="right")
+        ttk.Button(
+            bar,
+            text="全选",
+            command=self._select_all_accounts,
+            style="Compact.Ghost.TButton",
+        ).pack(side="right")
+        table = ttk.Frame(self.accounts_frame)
+        table.pack(fill="both", expand=True)
+        self.account_table = ttk.Treeview(
+            table,
+            columns=("selected", "name", "works", "status"),
+            show="headings",
+            selectmode="browse",
+        )
+        for col, label, width, stretch in (
+            ("selected", "勾选", 49, False),
+            ("name", "账号", 105, True),
+            ("works", "作品", 48, False),
+            ("status", "状态", 105, True),
+        ):
+            self.account_table.heading(col, text=label)
+            self.account_table.column(col, width=width, minwidth=35, stretch=stretch)
+        scrollbar = ttk.Scrollbar(
+            table, orient=tk.VERTICAL, command=self.account_table.yview
+        )
+        scrollbar.pack(side="right", fill="y")
+        self.account_table.configure(yscrollcommand=scrollbar.set)
+        self.account_table.pack(fill="both", expand=True)
+        self.account_table.bind("<<TreeviewSelect>>", self._show_selected_preview)
+        self.account_table.bind("<ButtonRelease-1>", self._on_account_table_click)
+        self.account_table.bind("<space>", self._toggle_focused_account)
 
-        accounts_body = ttk.Frame(accounts_frame)
-        accounts_body.pack(fill="both", expand=True, padx=5, pady=2)
-        self.accounts_canvas = tk.Canvas(
-            accounts_body,
-            background=self.COLORS["surface"],
-            borderwidth=0,
-            highlightthickness=0,
+        self.preview_frame = ttk.Frame(self.review_pane, padding=(5, 2))
+        ttk.Label(
+            self.preview_frame,
+            textvariable=self.preview_label,
+            style="CardTitle.TLabel",
+        ).pack(anchor="w")
+        self.preview_text = self._scrolling_text(
+            self.preview_frame, height=4, readonly=True
         )
-        accounts_scrollbar = ttk.Scrollbar(
-            accounts_body,
-            orient="vertical",
-            command=self.accounts_canvas.yview,
+        self.review_pane.add(
+            self.accounts_frame, minsize=300, stretch="never", width=410
         )
-        self.accounts_canvas.configure(yscrollcommand=accounts_scrollbar.set)
-        accounts_scrollbar.pack(side="right", fill="y")
-        self.accounts_canvas.pack(side="left", fill="both", expand=True)
-
-        self.accounts_inner = ttk.Frame(self.accounts_canvas)
-        accounts_window = self.accounts_canvas.create_window(
-            (0, 0),
-            window=self.accounts_inner,
-            anchor="nw",
-        )
-        self.accounts_inner.bind(
-            "<Configure>",
-            lambda _event: self.accounts_canvas.configure(
-                scrollregion=self.accounts_canvas.bbox("all")
-            ),
-        )
-        self.accounts_canvas.bind(
-            "<Configure>",
-            lambda event: self.accounts_canvas.itemconfigure(
-                accounts_window,
-                width=event.width,
-            ),
-        )
-        self._render_account_table_header()
-
-        preview_frame = ttk.LabelFrame(
-            review_pane,
-            text="账号作品预览（每个账号展示前 5 条）",
-        )
-        self.preview_text = tk.Text(preview_frame, height=4, wrap="none")
-        self.preview_text.pack(fill="both", expand=True)
-
-        review_pane.add(accounts_frame, weight=2)
-        review_pane.add(preview_frame, weight=3)
+        self.review_pane.add(self.preview_frame, minsize=290, stretch="always")
+        for var in (
+            self.range_var,
+            self.custom_range_var,
+            self.download_video_var,
+            self.download_image_var,
+            self.download_cover_var,
+        ):
+            var.trace_add("write", self._on_batch_filter_change)
 
     def _build_search_tab(self, parent: ttk.Frame) -> None:
         padding = {"padx": 10, "pady": 5}
@@ -976,7 +1059,9 @@ class DouKGuiApp:
             "输入一个或多个作品链接，采集评论与回复数据。",
         )
 
-        input_frame = ttk.LabelFrame(parent, text="作品链接（可粘贴多条链接，每行一条或用空格分隔）")
+        input_frame = ttk.LabelFrame(
+            parent, text="作品链接（可粘贴多条链接，每行一条或用空格分隔）"
+        )
         input_frame.pack(fill="x", **padding)
         self.comment_url_text = tk.Text(input_frame, height=3, wrap="none")
         self.comment_url_text.pack(fill="x", expand=True, padx=5, pady=5)
@@ -1021,7 +1106,9 @@ class DouKGuiApp:
             "批量提取抖音账号主页的基础信息与统计数据。",
         )
 
-        input_frame = ttk.LabelFrame(parent, text="抖音账号主页（可粘贴多条链接，每行一条或用空格分隔）")
+        input_frame = ttk.LabelFrame(
+            parent, text="抖音账号主页（可粘贴多条链接，每行一条或用空格分隔）"
+        )
         input_frame.pack(fill="x", **padding)
         self.user_url_text = tk.Text(input_frame, height=3, wrap="none")
         self.user_url_text.pack(fill="x", expand=True, padx=5, pady=5)
@@ -1033,9 +1120,7 @@ class DouKGuiApp:
             text="开始采集",
             style="Primary.TButton",
             command=self._on_user_clicked,
-        ).pack(
-            side="right"
-        )
+        ).pack(side="right")
 
         result_frame = ttk.LabelFrame(parent, text="账号信息采集结果")
         result_frame.pack(fill="both", expand=True, **padding)
@@ -1061,30 +1146,34 @@ class DouKGuiApp:
         combo.grid(row=row, column=column, sticky="we", padx=5, pady=3)
         return combo
 
-    def _render_account_table_header(self) -> None:
-        headers = ["选择", "序号", "UID", "昵称", "总作品数", "图集", "视频", "封面"]
-        for widget in self.accounts_inner.winfo_children():
-            widget.destroy()
-        for col, text in enumerate(headers):
-            ttk.Label(self.accounts_inner, text=text).grid(
-                row=0,
-                column=col,
-                sticky="w",
-                padx=2,
-            )
-        for col in range(len(headers)):
-            self.accounts_inner.columnconfigure(col, weight=1)
-
     def _refresh_login_state(self) -> None:
-        cookie = self.settings_data.get("cookie")
-        logged_in = isinstance(cookie, dict) and (
-            "sessionid" in cookie or "sessionid_ss" in cookie
+        self.login_state_var.set("○  正在核验抖音会话")
+        config = self.settings_data.copy()
+        generation = self.login_generation
+
+        def checked(result, error):
+            if generation != self.login_generation:
+                return
+            self._display_login_state(
+                result.state if result and error is None else SessionState.UNKNOWN
+            )
+
+        self._run_coro_in_thread(
+            verify_configured_session(config), checked, foreground=False
         )
+
+    def _display_login_state(self, state):
         self.login_state_var.set(
-            "●  抖音已登录" if logged_in else "○  抖音未登录"
+            {
+                SessionState.VERIFIED: "●  抖音已登录",
+                SessionState.GUEST: "○  抖音未登录",
+                SessionState.UNKNOWN: "○  抖音会话待核验",
+            }[state]
         )
 
     def _save_basic_settings(self) -> None:
+        if self.busy:
+            return
         settings = self.settings.read()
         changed = False
 
@@ -1106,9 +1195,10 @@ class DouKGuiApp:
         if changed:
             self.settings.update(settings)
         self.settings_data = settings
-        self._refresh_login_state()
 
     def _select_directory(self) -> None:
+        if not self._ensure_idle():
+            return
         directory = filedialog.askdirectory(
             title="选择下载根目录",
             initialdir=self.path_var.get() or None,
@@ -1134,30 +1224,69 @@ class DouKGuiApp:
             self._update_status(f"打开目录失败：{exc}")
 
     def _log(self, text: str) -> None:
+        follow = self.log_text.yview()[1] >= 0.999
+        self.log_text.configure(state="normal")
         self.log_text.insert(tk.END, text + "\n")
-        self.log_text.see(tk.END)
+        self.log_text.configure(state="disabled")
+        if follow:
+            self.log_text.see(tk.END)
 
     def _clear_log(self) -> None:
-        self.log_text.delete("1.0", tk.END)
+        self._render_text(self.log_text, "")
+
+    def _copy_log(self):
+        ranges = self.log_text.tag_ranges("sel")
+        content = (
+            self.log_text.get(*ranges) if ranges else self.log_text.get("1.0", "end-1c")
+        )
+        self.root.clipboard_clear()
+        self.root.clipboard_append(content)
+        self.status_var.set("已复制运行日志")
 
     def _console_log(self, text: str) -> None:
-        self.root.after(0, lambda: self._log(text))
+        self.notifications.put((self._log, (text,)))
+
+    def _dispatch_notifications(self):
+        for _ in range(100):
+            try:
+                callback, args = self.notifications.get_nowait()
+            except Empty:
+                break
+            callback(*args)
+            if self.closing:
+                return
+        self.root.after(45, self._dispatch_notifications)
 
     def _update_status(self, text: str) -> None:
         self.status_var.set(text)
         self._log(text)
-        self.root.update_idletasks()
 
-    def _run_coro_in_thread(self, coro, callback) -> None:
-        def worker() -> None:
+    def _ensure_idle(self):
+        if self.busy:
+            self.status_var.set("当前任务进行中，请等候完成或取消")
+        return not self.busy
+
+    def _run_coro_in_thread(self, coro, callback, *, foreground=True) -> None:
+        if foreground:
+            self.busy = True
+            self.preview_button.configure(state="disabled")
+            self._sync_download_button()
+
+        def finish(result, error):
+            if foreground:
+                self.busy = False
+                self.preview_button.configure(state="normal")
+            callback(result, error)
+            if not self.closing:
+                self._sync_download_button()
+
+        def worker():
             try:
-                result = asyncio.run(coro)
-                error = None
-            except Exception as exc:  # noqa: BLE001
-                result = None
-                error = exc
-                self._console_log(traceback.format_exc())
-            self.root.after(0, lambda: callback(result, error))
+                result, error = asyncio.run(coro), None
+            except Exception as exc:
+                result, error = None, exc
+                self._console_log(f"后台任务异常：{type(exc).__name__}")
+            self.notifications.put((finish, (result, error)))
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -1198,11 +1327,7 @@ class DouKGuiApp:
             return None
         if host == "douyin.com" or host.endswith(".douyin.com"):
             return "douyin"
-        if (
-            host == "b23.tv"
-            or host == "bilibili.com"
-            or host.endswith(".bilibili.com")
-        ):
+        if host == "b23.tv" or host == "bilibili.com" or host.endswith(".bilibili.com"):
             return "bilibili"
         return None
 
@@ -1233,13 +1358,13 @@ class DouKGuiApp:
                 records.extend(i for i in item if isinstance(i, dict))
         return records
 
-    def _configure_runtime_parameter(self, app: TikTokDownloader) -> None:
-        root_value = self.path_var.get().strip()
-        if root_value:
-            root_path = Path(root_value)
-            root_path.mkdir(parents=True, exist_ok=True)
-            app.parameter.root = root_path
-        app.parameter.storage_format = self.storage_format_var.get().strip().lower()
+    @asynccontextmanager
+    async def _douyin_task(self):
+        console = GuiConsole(gui_log=self._console_log, debug=False)
+        async with TikTokDownloader(console=console, desktop_task=True) as app:
+            app.check_config()
+            await app.check_settings(restart=False)
+            yield app
 
     def _build_download_cli(
         self,
@@ -1259,42 +1384,96 @@ class DouKGuiApp:
         cli.downloader.download_main_files = download_main_files
         return cli
 
-    def _on_url_text_click(self, event) -> str | None:
-        try:
-            index = self.url_text.index(f"@{event.x},{event.y}")
-        except tk.TclError:
-            return None
-        if self.url_text.compare(index, ">", "end-1c"):
-            content = self.url_text.get("1.0", "end-1c")
-            if content and not content.endswith("\n"):
-                self.url_text.insert("end", "\n")
-            self.url_text.mark_set("insert", "end-1c")
-            self.url_text.see("end")
-            return "break"
-        return None
     def _on_login_clicked(self) -> None:
-        self._update_status("正在启动 Playwright 获取抖音 Cookie...")
-        self._run_coro_in_thread(self._login_coro(), self._on_login_finished)
+        if self.login_control is not None:
+            self.login_control.focus.set()
+            return
+        if not self._ensure_idle():
+            return
+        try:
+            from cookie_extractor import LoginControl, login_in_browser
+        except ImportError:
+            self._update_status("缺少 Playwright。请安装项目依赖后重试登录。")
+            return
 
-    async def _login_coro(self):
-        console = GuiConsole(gui_log=self._console_log, debug=False)
-        # Cookie 更新不依赖下载器数据库、Parameter 或下载日志器。跳过它们可避免
-        # 登录前的路径初始化失败，同时让该按钮只执行自身需要的最小流程。
-        app = TikTokDownloader(console=console)
-        return await app.auto_cookie_external()
+        self.login_generation += 1
+        self.previous_login_text = self.login_state_var.get()
+        self.login_control = LoginControl()
+        self.login_state_var.set("○  等待平台验证")
+        self.login_message.set("正在打开抖音登录浏览器……")
+        self.login_controls.pack(fill="x", before=self.workspace, padx=8)
+        self.login_button.configure(text="回到登录浏览器")
+        self.login_cancel_button.configure(state="normal")
+        self.login_check_button.configure(state="disabled")
+        self._update_status("正在启动抖音官方页面。")
+        self._run_coro_in_thread(
+            login_in_browser(self.settings, self.login_control, self._report_login),
+            self._on_login_finished,
+        )
+
+    def _report_login(self, text):
+        self.notifications.put((self._set_login_message, (text,)))
+
+    def _set_login_message(self, text):
+        if self.login_control is None or self.login_control.cancel.is_set():
+            return
+        self.login_message.set(text)
+        self._update_status(text)
+        self.login_check_button.configure(
+            state="disabled" if text.startswith("正在核验") else "normal"
+        )
+
+    def _recheck_login(self):
+        if self.login_control is not None:
+            self.login_check_button.configure(state="disabled")
+            self.login_control.check.set()
+
+    def _cancel_login(self):
+        if self.login_control is not None:
+            self.login_control.cancel.set()
+            self.login_check_button.configure(state="disabled")
+            self.login_cancel_button.configure(state="disabled")
+            self.login_message.set("正在取消登录……")
 
     def _on_login_finished(self, result, error) -> None:
-        if error:
-            self._update_status(f"登录流程失败：{error}")
+        verified_config = self.login_control.verified_config
+        self.login_control = None
+        self.login_controls.pack_forget()
+        self.login_button.configure(text="登录 / 更新抖音")
+        if self.exit_after_login:
+            self._close()
             return
-        if not result:
-            self._update_status("登录流程未完成，请查看运行日志。")
+        if result is not None or error:
+            self.login_state_var.set(self.previous_login_text)
+            self._update_status(result or "登录流程未完成，原配置仍保留。")
+            if "正在核验" in self.previous_login_text:
+                self._refresh_login_state()
             return
         self.settings_data = self.settings.read()
-        self._refresh_login_state()
-        self._update_status("登录流程完成，Cookie 已更新。")
+        if any(
+            self.settings_data.get(key) != (verified_config or {}).get(key)
+            for key in ("cookie", "proxy", "browser_info")
+        ):
+            self._refresh_login_state()
+            self._update_status("登录完成后配置发生变更，正在重新核验当前配置。")
+            return
+        self._display_login_state(SessionState.VERIFIED)
+        self._invalidate_preview()
+        self._update_status("浏览器与下载器会话已通过核验，抖音已登录。")
+
+    def _close(self):
+        if self.login_control is not None:
+            self.exit_after_login = True
+            self._cancel_login()
+        elif self.busy:
+            self._update_status("请等候当前任务完成或取消后关闭窗口。")
+        else:
+            self.closing = True
+            self.root.destroy()
 
     def _on_single_download_clicked(self) -> None:
+        if not self._ensure_idle():
+            return
         urls = self._parse_text_urls(self.single_url_text)
         supported = [
             (url, platform)
@@ -1315,9 +1494,8 @@ class DouKGuiApp:
         self._save_basic_settings()
         quality = self.single_quality_var.get()
         download_cover = self.single_cover_var.get()
-        root_value = (
-            self.path_var.get().strip()
-            or str(self.settings_data.get("root") or PROJECT_ROOT.joinpath("Download"))
+        root_value = self.path_var.get().strip() or str(
+            self.settings_data.get("root") or PROJECT_ROOT.joinpath("Download")
         )
         storage_format = self.storage_format_var.get().strip().lower()
         platform_name = "抖音" if platform == "douyin" else "哔哩哔哩"
@@ -1356,10 +1534,7 @@ class DouKGuiApp:
             )
             return await asyncio.to_thread(downloader.download, url)
 
-        console = GuiConsole(gui_log=self._console_log, debug=False)
-        async with TikTokDownloader(console=console) as app:
-            app.check_config()
-            await app.check_settings(restart=False)
+        async with self._douyin_task() as app:
             app.parameter.root = root
             app.parameter.storage_format = storage_format
             cli = self._build_download_cli(
@@ -1380,7 +1555,7 @@ class DouKGuiApp:
             )
             async with logger(
                 record_root,
-                console=console,
+                console=app.console,
                 **params,
             ) as record:
                 data = await cli._handle_detail(  # type: ignore[attr-defined]
@@ -1435,7 +1610,9 @@ class DouKGuiApp:
                 "uploader": str(item.get("nickname") or ""),
                 "type": str(item.get("type") or ""),
                 "filepath": (
-                    str(new_files[0]) if len(new_files) == 1 else str(output_dir.resolve())
+                    str(new_files[0])
+                    if len(new_files) == 1
+                    else str(output_dir.resolve())
                 ),
                 "skipped": not new_files,
             }
@@ -1503,297 +1680,337 @@ class DouKGuiApp:
         else:
             self._update_status(f"{platform}素材下载完成。")
 
+    def _batch_input(self):
+        urls = tuple(self._parse_text_urls(self.url_text))
+        limit = parse_limit(self.range_var.get(), self.custom_range_var.get())
+        types = set()
+        if self.download_video_var.get():
+            types.update(("视频", "实况"))
+        if self.download_image_var.get():
+            types.add("图集")
+        return urls, BatchSelection(
+            limit, frozenset(types), self.download_cover_var.get()
+        )
+
+    def _on_homepage_edit(self, _event):
+        if self.url_text.edit_modified():
+            self.url_text.edit_modified(False)
+            self._on_batch_filter_change()
+
+    def _on_batch_filter_change(self, *_args):
+        self.custom_range.configure(
+            state="normal" if self.range_var.get() == "自定义" else "disabled"
+        )
+        if self.preview_signature is None:
+            return
+        try:
+            current = self._batch_input()
+        except ValueError:
+            current = None
+        if current != self.preview_signature:
+            self._invalidate_preview()
+            self.status_var.set("链接或采集条件已变更，请重新获取预览。")
+
+    def _invalidate_preview(self):
+        self.preview_signature = None
+        self.accounts_data = []
+        self.selected_accounts.clear()
+        rows = self.account_table.get_children()
+        if rows:
+            self.account_table.delete(*rows)
+        self.accounts_count_var.set("账号（0）")
+        self.preview_label.set("作品预览")
+        self._render_text(self.preview_text, "")
+        self._sync_download_button()
+
     def _on_preview_clicked(self) -> None:
-        urls = self._parse_text_urls(self.url_text)
-        if not urls:
-            messagebox.showwarning("提示", "请先输入至少一个抖音账号主页链接。")
+        if not self._ensure_idle():
+            return
+        try:
+            urls, selection = self._batch_input()
+            if not urls:
+                raise ValueError("请先输入至少一个抖音账号主页链接。")
+            if not selection.media_types and not selection.cover:
+                raise ValueError("请选择视频、图集或封面。")
+        except ValueError as error:
+            messagebox.showwarning("采集设置", str(error), parent=self.root)
             return
         self._save_basic_settings()
-        self.preview_text.delete("1.0", tk.END)
-        self._update_status("正在获取账号作品预览...")
-        self._run_coro_in_thread(self._preview_coro(urls), self._on_preview_finished)
+        self._invalidate_preview()
+        self.preview_cancel = threading.Event()
+        self.preview_cancel_button.configure(state="normal")
+        self._update_status("正在获取账号作品预览……")
+        self._run_coro_in_thread(
+            self._preview_coro(urls, selection, self.preview_cancel),
+            lambda result, error: self._on_preview_finished(
+                (urls, selection), result, error
+            ),
+        )
 
-    async def _preview_coro(self, urls: list[str]):
-        console = GuiConsole(gui_log=self._console_log, debug=False)
-        async with TikTokDownloader(console=console) as app:
-            app.check_config()
-            await app.check_settings(restart=False)
-            self._configure_runtime_parameter(app)
+    def _cancel_preview(self):
+        if self.preview_cancel is not None:
+            self.preview_cancel.set()
+            self.preview_cancel_button.configure(state="disabled")
+            self._update_status("正在取消采集，已取得的作品会保留。")
+
+    async def _preview_coro(self, urls, selection, cancelled):
+        accounts = []
+        errors = []
+        async with self._douyin_task() as app:
             cli = TikTok(app.parameter, app.database)
-
-            accounts: list[tuple[str, str, list[dict[str, Any]]]] = []
-            errors: list[str] = []
-            for url in urls:
+            seen_accounts = set()
+            for index, url in enumerate(urls, start=1):
+                if cancelled.is_set():
+                    errors.append("采集已取消，后续账号未开始。")
+                    break
                 try:
-                    uid, name, data = await self._gui_fetch_account_works(cli, url)
-                    if data:
-                        accounts.append((uid, name, data))
-                    else:
-                        errors.append(f"链接 {url} 未获取到任何作品。")
-                except Exception as exc:  # noqa: BLE001
-                    errors.append(f"链接 {url} 预览失败：{exc}")
-            return {"accounts": accounts, "errors": errors}
-
-    @staticmethod
-    async def _gui_fetch_account_works(
-        cli: TikTok,
-        homepage_url: str,
-    ) -> tuple[str, str, list[dict[str, Any]]]:
-        sec_user_id = await cli.check_sec_user_id(homepage_url)
-        if not sec_user_id:
-            raise RuntimeError("无法从主页链接中提取 sec_user_id。")
-
-        info = await cli.get_user_info_data(sec_user_id=sec_user_id)
-        account_data, earliest, latest = await cli._get_account_data(  # type: ignore[attr-defined]
-            sec_user_id=sec_user_id,
-            tab="post",
-            earliest="",
-            latest="",
-            pages=None,
-        )
-        if not any(account_data):
-            return sec_user_id, "", []
-
-        data = await cli._batch_process_detail(  # type: ignore[attr-defined]
-            account_data,
-            api=True,
-            earliest=earliest,
-            latest=latest,
-            tiktok=False,
-            info=info,
-            mode="post",
-            mark="",
-            user_id=sec_user_id,
-        )
-        if not data:
-            return sec_user_id, "", []
-        return data[0].get("uid", sec_user_id), data[0].get("nickname", ""), data
-
-    def _on_preview_finished(self, result, error) -> None:
-        if error:
-            self._update_status(f"获取预览失败：{error}")
-            return
-        if not result or not result["accounts"]:
-            for msg in (result or {}).get("errors", []):
-                self._log(msg)
-            self._update_status("未获取到任何作品。")
-            return
-
-        accounts = result["accounts"]
-        for msg in result["errors"]:
-            self._log(msg)
-
-        self.accounts_data = accounts
-        total = sum(len(data) for _, _, data in accounts)
-        image_count = sum(
-            1 for _, _, data in accounts for item in data if item.get("type") == "图集"
-        )
-        video_count = sum(
-            1
-            for _, _, data in accounts
-            for item in data
-            if item.get("type") in {"视频", "实况"}
-        )
-        cover_count = sum(
-            1 for _, _, data in accounts for item in data if item.get("static_cover")
-        )
-
-        self.total_var.set(str(total))
-        self.image_var.set(str(image_count))
-        self.video_var.set(str(video_count))
-        self.cover_var.set(str(cover_count))
-        self.accounts_count_var.set(f"已识别主页数：{len(accounts)}")
-
-        self._render_account_table_header()
-        self.account_check_vars.clear()
-        for row, (uid, name, data) in enumerate(accounts, start=1):
-            var = tk.BooleanVar(value=True)
-            self.account_check_vars.append(var)
-            ttk.Checkbutton(self.accounts_inner, variable=var).grid(
-                row=row,
-                column=0,
-                sticky="w",
-                padx=2,
-            )
-            image_i = sum(1 for item in data if item.get("type") == "图集")
-            video_i = sum(
-                1 for item in data if item.get("type") in {"视频", "实况"}
-            )
-            cover_i = sum(1 for item in data if item.get("static_cover"))
-            values = [
-                str(row),
-                uid,
-                name,
-                str(len(data)),
-                str(image_i),
-                str(video_i),
-                str(cover_i),
-            ]
-            for col, value in enumerate(values, start=1):
-                ttk.Label(self.accounts_inner, text=value).grid(
-                    row=row,
-                    column=col,
-                    sticky="w",
-                    padx=2,
-                )
-
-        lines: list[str] = []
-        for index, (uid, name, data) in enumerate(accounts, start=1):
-            lines.append(f"账号 {index}: UID={uid} 昵称={name} 作品数={len(data)}")
-            for item in data[:5]:
-                lines.append(
-                    "  [{type}] {id} - {desc}".format(
-                        type=item.get("type", ""),
-                        id=item.get("id", ""),
-                        desc=self._shorten(item.get("desc", ""), 90),
+                    account = await preview_homepage(cli, url, selection, cancelled)
+                except Exception as exc:
+                    errors.append(
+                        f"第 {index} 个链接获取失败（{type(exc).__name__}）。"
                     )
-                )
-            lines.append("")
+                    continue
+                if account.stop is StopReason.UNCONFIRMED_ACCOUNT:
+                    errors.append(f"第 {index} 个链接：{account.stop.value}。")
+                    continue
+                if account.uid not in seen_accounts:
+                    seen_accounts.add(account.uid)
+                    accounts.append(account)
+        return accounts, errors
 
-        self.preview_text.delete("1.0", tk.END)
-        self.preview_text.insert(
-            tk.END,
-            "\n".join(lines) if lines else "未获取到任何作品信息。\n",
+    def _on_preview_finished(self, signature, result, error) -> None:
+        self.preview_cancel = None
+        self.preview_cancel_button.configure(state="disabled")
+        if error:
+            self._update_status(f"获取预览失败（{type(error).__name__}）。")
+            return
+        try:
+            same_input = self._batch_input() == signature
+        except ValueError:
+            same_input = False
+        if not same_input:
+            self._update_status("预览期间采集条件已变更，请重新获取预览。")
+            return
+        self.preview_signature = signature
+        self.accounts_data, errors = result
+        self.selected_accounts = {
+            index for index, account in enumerate(self.accounts_data) if account.works
+        }
+        for index, account in enumerate(self.accounts_data):
+            self.account_table.insert(
+                "", "end", iid=str(index), values=self._account_row(index)
+            )
+            self._log(f"{account.name or account.uid}：{account.summary}。")
+        for message in errors:
+            self._log(message)
+        count = len(self.accounts_data)
+        self.accounts_count_var.set(f"账号（{count}）")
+        if count:
+            self.account_table.selection_set("0")
+            self.account_table.focus("0")
+            self._show_selected_preview()
+        if any(account.stop is StopReason.LOGIN for account in self.accounts_data):
+            self.login_generation += 1
+            self._refresh_login_state()
+        partial = any(
+            a.stop not in (StopReason.END, StopReason.LIMIT) for a in self.accounts_data
         )
-        self._update_status("预览完成。")
+        if not count and errors:
+            self._update_status("未确认有效主页，请查看运行日志。")
+        elif errors or partial:
+            self._update_status("预览部分完成，请查看各账号状态和运行日志。")
+        else:
+            self._update_status(f"预览完成，已识别 {count} 个账号。")
+        self._sync_download_button()
+
+    def _account_row(self, index):
+        account = self.accounts_data[index]
+        marker = "☑" if index in self.selected_accounts else "☐"
+        status = {
+            StopReason.END: "已取完",
+            StopReason.LIMIT: "达到上限",
+            StopReason.LOGIN: "需登录 · 未取完",
+            StopReason.NETWORK: "请求失败 · 未取完",
+            StopReason.INVALID: "数据异常 · 未取完",
+            StopReason.UNCONFIRMED_ACCOUNT: "账号未确认",
+            StopReason.WORKS_UNAVAILABLE: "作品不可见 · 未取完",
+            StopReason.REPEATED: "分页异常 · 未取完",
+            StopReason.CANCELLED: "已取消 · 未取完",
+        }[account.stop]
+        return marker, account.name or account.uid, len(account.works), status
+
+    def _show_selected_preview(self, _event=None):
+        selected = self.account_table.selection()
+        if not selected:
+            return
+        account = self.accounts_data[int(selected[0])]
+        total = "未知" if account.total is None else str(account.total)
+        self.preview_label.set(f"作品预览（{len(account.works)} 条）")
+        lines = [
+            f"{account.name or account.uid}  ·  账号总作品数 {total}",
+            account.summary,
+            "",
+        ]
+        for item in account.works:
+            lines.append(
+                f"[{item.get('type', '')}] {item.get('id', '')}\n{item.get('desc', '')}\n"
+            )
+        self._render_text(self.preview_text, "\n".join(lines))
+        self.preview_text.see("1.0")
+
+    def _on_account_table_click(self, event):
+        if self.account_table.identify_column(event.x) == "#1":
+            row = self.account_table.identify_row(event.y)
+            if row:
+                self._toggle_account(int(row))
+
+    def _toggle_focused_account(self, _event):
+        row = self.account_table.focus()
+        if row:
+            self._toggle_account(int(row))
+        return "break"
+
+    def _toggle_account(self, index):
+        if not self.accounts_data[index].works:
+            return
+        self.selected_accounts.symmetric_difference_update((index,))
+        self.account_table.item(str(index), values=self._account_row(index))
+        self._sync_download_button()
+
+    def _sync_download_button(self):
+        selected = [self.accounts_data[index] for index in self.selected_accounts]
+        count = sum(len(account.works) for account in selected)
+        covers = sum(
+            bool(work.get("static_cover"))
+            for account in selected
+            for work in account.works
+        )
+        if self.preview_signature is None:
+            self.batch_summary.set("勾选账号后显示待下载数量")
+        else:
+            text = f"已勾选 {len(selected)} 个账号 · 待下载 {count} 条"
+            if self.preview_signature[1].cover:
+                text += f" · 封面 {covers} 张"
+            self.batch_summary.set(text)
+        self.download_button.configure(
+            state="normal" if count and not self.busy else "disabled"
+        )
 
     def _on_download_clicked(self) -> None:
-        if not self.accounts_data:
-            messagebox.showwarning("提示", "请先获取预览，再进行下载。")
+        if not self._ensure_idle() or self.preview_signature is None:
             return
-        if not self.account_check_vars:
-            messagebox.showwarning("提示", "未识别到主页链接，请重新获取预览。")
+        try:
+            if self.preview_signature != self._batch_input():
+                self._invalidate_preview()
+                raise ValueError("采集条件已变更，请重新获取预览。")
+        except ValueError as error:
+            messagebox.showwarning("下载设置", str(error), parent=self.root)
             return
-
-        selected_accounts: list[tuple[str, str, list[dict[str, Any]]]] = []
-        for account, var in zip(self.accounts_data, self.account_check_vars):
-            if var.get():
-                selected_accounts.append(account)
-        if not selected_accounts:
-            messagebox.showwarning("提示", "请至少选择一个主页链接再进行下载。")
-            return
-
-        media_types: set[str] = set()
-        if self.download_image_var.get():
-            media_types.add("图集")
-        if self.download_video_var.get():
-            media_types.update({"视频", "实况"})
-        download_cover = self.download_cover_var.get()
-        if not media_types and not download_cover:
-            messagebox.showwarning("提示", "请至少选择一种下载内容。")
-            return
-
-        media_jobs: list[tuple[str, str, list[dict[str, Any]]]] = []
-        cover_jobs: list[tuple[str, str, list[dict[str, Any]]]] = []
-        cleanup_jobs: list[tuple[str, list[str]]] = []
-        for uid, name, data in selected_accounts:
-            cleanup_jobs.append(
-                (uid, [str(item.get("id")) for item in data if item.get("id")])
-            )
-            if media_types:
-                filtered = [item for item in data if item.get("type") in media_types]
-                if filtered:
-                    media_jobs.append((uid, name, filtered))
-            if download_cover:
-                cover_items = [item for item in data if item.get("static_cover")]
-                if cover_items:
-                    cover_jobs.append((uid, name, cover_items))
-
-        if not media_jobs and not cover_jobs:
-            messagebox.showwarning("提示", "当前筛选条件下没有可下载的内容。")
-            return
-
         self._save_basic_settings()
-        self._update_status("正在下载选中的内容...")
+        selection = self.preview_signature[1]
+        accounts = [self.accounts_data[i] for i in sorted(self.selected_accounts)]
+        if not accounts:
+            return
+        overwrite = self.overwrite_var.get()
+        if overwrite:
+            root = self.settings_data.get("root") or PROJECT_ROOT
+            if not messagebox.askyesno(
+                "确认清空账号发布目录",
+                f"将清空 {len(accounts)} 个所选账号的发布目录，再下载预览中的作品。"
+                f"\n下载根目录：{root}\n\n确定继续？",
+                icon="warning",
+                parent=self.root,
+            ):
+                return
+        self._update_status("正在下载预览中已勾选的作品……")
         self._run_coro_in_thread(
-            self._download_coro(media_jobs, cover_jobs, cleanup_jobs),
+            self._download_coro(accounts, selection, overwrite),
             self._on_download_finished,
         )
 
+    async def _download_coro(self, accounts, selection, overwrite):
+        totals = dict.fromkeys(DownloadOutcome, 0)
+        async with self._douyin_task() as app:
+            cli = self._build_download_cli(
+                app,
+                download_main_files=bool(selection.media_types),
+                download_cover=selection.cover,
+            )
+            for account in accounts:
+                folder_name = app.parameter.CLEANER.filter_name(
+                    account.name, "抖音账号"
+                )
+                self._console_log(
+                    f"{account.name or account.uid}：队列 {len(account.works)} 条。"
+                )
+                try:
+                    if overwrite and cli.downloader.download:
+                        folder = cli.downloader.storage_folder(
+                            "post", account.uid, folder_name
+                        )
+                        root = app.parameter.root.resolve()
+                        if (
+                            folder.resolve() != root / folder.name
+                            or folder.is_symlink()
+                        ):
+                            raise ValueError("无法确认清理路径")
+                        shutil.rmtree(folder)
+                    with TemporaryDirectory(
+                        prefix="homepage-", dir=app.parameter.cache
+                    ) as cache:
+                        cli.downloader.cache = Path(cache)
+                        outcomes = (
+                            await cli.download_detail_batch(
+                                account.works,
+                                tiktok=False,
+                                mode="post",
+                                user_id=account.uid,
+                                user_name=folder_name,
+                                identify_works=True,
+                            )
+                            or {}
+                        )
+                except Exception as exc:
+                    outcomes = {}
+                    self._console_log(
+                        f"{account.name or account.uid} 下载操作失败（{type(exc).__name__}）。"
+                    )
+                for work in account.works:
+                    work_id = work["id"]
+                    outcome = outcomes.get(work_id, DownloadOutcome.FAILED)
+                    totals[outcome] += 1
+                    self._console_log(f"作品 {work_id}：{outcome.value}。")
+                try:
+                    await self._export_batch_results(cli, app.parameter, account)
+                except Exception as exc:
+                    self._console_log(f"作品数据导出失败（{type(exc).__name__}）。")
+        return totals
+
     @staticmethod
-    def _clear_account_folder(root: Path, uid: str) -> None:
-        root_path = Path(root)
-        if not root_path.is_dir():
+    async def _export_batch_results(cli, parameter, account):
+        if not parameter.storage_format:
             return
-        prefix = f"UID{uid}_"
-        for child in root_path.iterdir():
-            if child.is_dir() and child.name.startswith(prefix):
-                shutil.rmtree(child, ignore_errors=True)
-
-    async def _download_coro(
-        self,
-        media_jobs: list[tuple[str, str, list[dict[str, Any]]]],
-        cover_jobs: list[tuple[str, str, list[dict[str, Any]]]],
-        cleanup_jobs: list[tuple[str, list[str]]],
-    ) -> dict[str, int]:
-        console = GuiConsole(gui_log=self._console_log, debug=False)
-        async with TikTokDownloader(console=console) as app:
-            app.check_config()
-            await app.check_settings(restart=False)
-            self._configure_runtime_parameter(app)
-
-            if self.overwrite_var.get():
-                for uid, ids in cleanup_jobs:
-                    self._clear_account_folder(app.parameter.root, uid)
-                    if ids:
-                        try:
-                            await app.database.delete_download_data(ids)
-                        except Exception:  # noqa: BLE001
-                            pass
-
-            if media_jobs:
-                media_cli = self._build_download_cli(
-                    app,
-                    download_main_files=True,
-                    download_cover=False,
-                )
-                for uid, name, data in media_jobs:
-                    self._console_log(
-                        f"开始下载主页 UID={uid} 昵称={name} 的作品文件，数量: {len(data)}"
-                    )
-                    await media_cli.download_detail_batch(
-                        data,
-                        tiktok=False,
-                        mode="post",
-                        mark="",
-                        user_id=uid,
-                        user_name=name,
-                    )
-
-            if cover_jobs:
-                cover_cli = self._build_download_cli(
-                    app,
-                    download_main_files=False,
-                    download_cover=True,
-                )
-                for uid, name, data in cover_jobs:
-                    self._console_log(
-                        f"开始下载主页 UID={uid} 昵称={name} 的封面图，数量: {len(data)}"
-                    )
-                    await cover_cli.download_detail_batch(
-                        data,
-                        tiktok=False,
-                        mode="post",
-                        mark="",
-                        user_id=uid,
-                        user_name=name,
-                    )
-
-        return {
-            "media_accounts": len(media_jobs),
-            "cover_accounts": len(cover_jobs),
-        }
+        root, params, logger = cli.record.run(parameter, type_="detail")
+        async with logger(
+            root, name=f"UID{account.uid}_发布作品", console=cli.console, **params
+        ) as record:
+            for work in account.works:
+                await record.save([work.get(key, "") for key in record.field_keys])
 
     def _on_download_finished(self, result, error) -> None:
         if error:
-            self._update_status(f"下载失败：{error}")
+            self._update_status(
+                f"下载任务中断（{type(error).__name__}），请查看运行日志。"
+            )
             return
-        media_accounts = result.get("media_accounts", 0) if result else 0
-        cover_accounts = result.get("cover_accounts", 0) if result else 0
-        self._update_status(
-            f"下载完成。作品下载账号数：{media_accounts}，封面下载账号数：{cover_accounts}。"
+        summary = "，".join(
+            f"{outcome.value} {result[outcome]} 条" for outcome in DownloadOutcome
         )
+        self._update_status(f"下载结果 · {summary}。")
+
     def _on_search_clicked(self) -> None:
+        if not self._ensure_idle():
+            return
         keyword = self.search_keyword_var.get().strip()
         if not keyword:
             messagebox.showwarning("提示", "请输入搜索关键词。")
@@ -1827,24 +2044,27 @@ class DouKGuiApp:
         self._run_coro_in_thread(self._search_coro(model), self._on_search_finished)
 
     async def _search_coro(self, model) -> dict[str, Any]:
-        console = GuiConsole(gui_log=self._console_log, debug=False)
-        async with TikTokDownloader(console=console) as app:
-            app.check_config()
-            await app.check_settings(restart=False)
-            self._configure_runtime_parameter(app)
+        async with self._douyin_task() as app:
             cli = TikTok(app.parameter, app.database)
             name = cli._generate_search_name(model)
-            data = await cli.deal_search_data(model)
-            return {"channel": model.channel, "name": name, "data": data or []}
+            data, issue = await cli.collect_search_data(model)
+            return {
+                "channel": model.channel,
+                "name": name,
+                "data": data or [],
+                "issue": issue,
+            }
 
     def _on_search_finished(self, result, error) -> None:
         if error:
             self._update_status(f"搜索采集失败：{error}")
             return
         data = self._flatten_records(result.get("data", []) if result else [])
+        issue = result.get("issue") if result else None
         if not data:
-            self._render_text(self.search_result_text, "未采集到搜索结果。")
-            self._update_status("搜索结果为空。")
+            message = issue.value if issue else "未采集到搜索结果。"
+            self._render_text(self.search_result_text, message)
+            self._update_status(message)
             return
         content = self._format_search_result(
             result["channel"],
@@ -1852,11 +2072,16 @@ class DouKGuiApp:
             data,
         )
         self._render_text(self.search_result_text, content)
-        self._update_status(
-            f"搜索采集完成，已保存：{result['name']}，结果数：{len(data)}。"
-        )
+        if issue:
+            self._update_status(f"搜索部分完成，已保存 {len(data)} 条。{issue.value}")
+        else:
+            self._update_status(
+                f"搜索采集完成，已保存：{result['name']}，结果数：{len(data)}。"
+            )
 
     def _on_comment_clicked(self) -> None:
+        if not self._ensure_idle():
+            return
         urls = self._parse_text_urls(self.comment_url_text)
         if not urls:
             messagebox.showwarning("提示", "请先输入至少一个作品链接。")
@@ -1884,11 +2109,7 @@ class DouKGuiApp:
         with_reply: bool,
         pages: int | None,
     ) -> dict[str, Any]:
-        console = GuiConsole(gui_log=self._console_log, debug=False)
-        async with TikTokDownloader(console=console) as app:
-            app.check_config()
-            await app.check_settings(restart=False)
-            self._configure_runtime_parameter(app)
+        async with self._douyin_task() as app:
             cli = TikTok(app.parameter, app.database)
 
             records: list[tuple[str, list[dict[str, Any]]]] = []
@@ -1922,13 +2143,17 @@ class DouKGuiApp:
         content = self._format_comment_result(result["records"], result["with_reply"])
         if result["errors"]:
             content = content + "\n\n异常信息：\n" + "\n".join(result["errors"])
-        self._render_text(self.comment_result_text, content.strip() or "未采集到评论数据。")
+        self._render_text(
+            self.comment_result_text, content.strip() or "未采集到评论数据。"
+        )
         total_records = sum(len(data) for _, data in result["records"])
         self._update_status(
             f"评论采集完成，共保存 {len(result['records'])} 个作品的数据，记录数：{total_records}。"
         )
 
     def _on_user_clicked(self) -> None:
+        if not self._ensure_idle():
+            return
         urls = self._parse_text_urls(self.user_url_text)
         if not urls:
             messagebox.showwarning("提示", "请先输入至少一个账号主页链接。")
@@ -1939,11 +2164,7 @@ class DouKGuiApp:
         self._run_coro_in_thread(self._user_coro(urls), self._on_user_finished)
 
     async def _user_coro(self, urls: list[str]) -> dict[str, Any]:
-        console = GuiConsole(gui_log=self._console_log, debug=False)
-        async with TikTokDownloader(console=console) as app:
-            app.check_config()
-            await app.check_settings(restart=False)
-            self._configure_runtime_parameter(app)
+        async with self._douyin_task() as app:
             cli = TikTok(app.parameter, app.database)
 
             users: list[dict[str, Any]] = []
@@ -1974,8 +2195,14 @@ class DouKGuiApp:
         content = self._format_user_result(result["data"])
         if result["errors"]:
             content = content + "\n\n异常信息：\n" + "\n".join(result["errors"])
-        self._render_text(self.user_result_text, content.strip() or "未采集到账号数据。")
-        self._update_status(f"账号信息采集完成，共保存 {len(result['data'])} 条账号数据。")
+        self._render_text(
+            self.user_result_text, content.strip() or "未采集到账号数据。"
+        )
+        count = len(result["data"])
+        if result["errors"]:
+            self._update_status(f"已保存 {count} 条账号数据，部分主页无法读取。")
+        else:
+            self._update_status(f"账号信息采集完成，共保存 {count} 条账号数据。")
 
     def _update_search_mode_controls(self) -> None:
         channel = self.search_mode_map[self.search_mode_var.get()]
@@ -2014,9 +2241,11 @@ class DouKGuiApp:
             combo.configure(state="readonly")
 
     def _render_text(self, widget: tk.Text, content: str) -> None:
+        state = widget.cget("state")
+        widget.configure(state="normal")
         widget.delete("1.0", tk.END)
-        widget.insert(tk.END, content)
-        widget.see("1.0")
+        widget.insert("1.0", content)
+        widget.configure(state=state)
 
     def _format_fields(
         self,
@@ -2048,8 +2277,18 @@ class DouKGuiApp:
     ) -> str:
         header = [f"保存名称：{name}", f"结果数量：{len(data)}", "", "结果预览："]
         fields_map = {
-            0: [("id", "作品ID"), ("type", "类型"), ("nickname", "昵称"), ("desc", "描述")],
-            1: [("id", "作品ID"), ("type", "类型"), ("nickname", "昵称"), ("desc", "描述")],
+            0: [
+                ("id", "作品ID"),
+                ("type", "类型"),
+                ("nickname", "昵称"),
+                ("desc", "描述"),
+            ],
+            1: [
+                ("id", "作品ID"),
+                ("type", "类型"),
+                ("nickname", "昵称"),
+                ("desc", "描述"),
+            ],
             2: [
                 ("nickname", "昵称"),
                 ("unique_id", "抖音号"),
@@ -2110,15 +2349,26 @@ class DouKGuiApp:
         return "\n".join(lines)
 
     def _select_all_accounts(self) -> None:
-        for var in self.account_check_vars:
-            var.set(True)
+        self.selected_accounts = {
+            i for i, account in enumerate(self.accounts_data) if account.works
+        }
+        self._refresh_account_rows()
 
     def _deselect_all_accounts(self) -> None:
-        for var in self.account_check_vars:
-            var.set(False)
+        self.selected_accounts.clear()
+        self._refresh_account_rows()
+
+    def _refresh_account_rows(self):
+        for i in range(len(self.accounts_data)):
+            self.account_table.item(str(i), values=self._account_row(i))
+        self._sync_download_button()
 
 
 def main() -> None:
+    if sys.platform == "win32":
+        from ctypes import windll
+
+        windll.shcore.SetProcessDpiAwareness(1)
     root = tk.Tk()
     DouKGuiApp(root)
     root.mainloop()

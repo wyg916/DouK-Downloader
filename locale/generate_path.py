@@ -5,8 +5,8 @@ ROOT = Path(__file__).resolve().parent.parent
 
 def find_python_files(dir_, file):
     with open(file, "w", encoding="utf-8") as f:
-        for py_file in dir_.rglob("*.py"):  # 递归查找所有 .py 文件
-            f.write(str(py_file) + "\n")  # 写入文件路径
+        for py_file in sorted(dir_.rglob("*.py")):
+            f.write(py_file.relative_to(ROOT).as_posix() + "\n")
 
 
 # 设置源目录和输出文件

@@ -60,6 +60,7 @@ class Extractor:
             params,
             params.client_tiktok if tiktok else params.client,
             params.headers_tiktok if tiktok else params.headers,
+            credential_host="www.tiktok.com" if tiktok else "www.douyin.com",
         )
 
     async def run(

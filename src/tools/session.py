@@ -1,8 +1,9 @@
 from typing import TYPE_CHECKING, Union
 
+from curl_cffi.requests import AsyncSession
 from httpx import AsyncClient, AsyncHTTPTransport, Client, HTTPTransport
 
-from ..custom import TIMEOUT, USERAGENT
+from ..custom import IMPERSONATE, TIMEOUT, USERAGENT
 from ..tools import DownloaderError
 from .capture import capture_error_params
 from .retry import Retry
@@ -11,7 +12,7 @@ if TYPE_CHECKING:
     from ..record import BaseLogger, LoggerManager
     from ..testers import Logger
 
-__all__ = ["request_params", "create_client"]
+__all__ = ["request_params", "create_client", "create_api_client"]
 
 
 def create_client(
@@ -34,6 +35,29 @@ def create_client(
             "http://": AsyncHTTPTransport(proxy=proxy),
             "https://": AsyncHTTPTransport(proxy=proxy),
         },
+        *args,
+        **kwargs,
+    )
+
+
+def create_api_client(
+    timeout=TIMEOUT,
+    headers: dict = None,
+    proxy: str = None,
+    impersonate=IMPERSONATE,
+    *args,
+    allow_redirects=True,
+    verify=False,
+    **kwargs,
+) -> AsyncSession:
+    """Create a browser-impersonating client for signed platform APIs."""
+    return AsyncSession(
+        headers=headers,
+        timeout=timeout,
+        allow_redirects=allow_redirects,
+        verify=verify,
+        proxy=proxy,
+        impersonate=impersonate,
         *args,
         **kwargs,
     )

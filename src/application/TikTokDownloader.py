@@ -1,11 +1,10 @@
 from asyncio import CancelledError, run
 from pathlib import Path
-from sys import executable
+from re import fullmatch
 from threading import Event, Thread
 from time import sleep
 
 from httpx import RequestError, get
-from subprocess import CalledProcessError, run as run_subprocess
 
 from src.config import Parameter, Settings
 from src.custom import (
@@ -24,6 +23,7 @@ from src.custom import (
     VERSION_BETA,
     VERSION_MAJOR,
     VERSION_MINOR,
+    VERSION_PATCH,
 )
 from src.manager import Database, DownloadRecorder
 from src.module import Cookie, MigrateFolder
@@ -34,6 +34,7 @@ from src.tools import (
     DownloaderError,
     RenameCompatible,
     choose,
+    cookie_str_to_dict,
     remove_empty_directories,
     safe_pop,
 )
@@ -52,6 +53,7 @@ __all__ = ["TikTokDownloader"]
 class TikTokDownloader:
     VERSION_MAJOR = VERSION_MAJOR
     VERSION_MINOR = VERSION_MINOR
+    VERSION_PATCH = VERSION_PATCH
     VERSION_BETA = VERSION_BETA
     NAME = PROJECT_NAME
     WIDTH = 50
@@ -60,6 +62,8 @@ class TikTokDownloader:
     def __init__(
         self,
         console: ColorfulConsole | None = None,
+        *,
+        desktop_task: bool = False,
     ):
         self.rename_compatible()
         # 允许外部注入自定义 Console（例如 GUI 模式下同步到界面日志）
@@ -67,6 +71,7 @@ class TikTokDownloader:
             debug=self.VERSION_BETA,
         )
         self.logger = None
+        self.desktop_task = desktop_task
         self.recorder = None
         self.settings = Settings(PROJECT_ROOT, self.console)
         self.event_cookie = Event()
@@ -103,10 +108,13 @@ class TikTokDownloader:
         return self
 
     async def __aexit__(self, exc_type, exc_val, exc_tb):
-        await self.database.__aexit__(exc_type, exc_val, exc_tb)
-        if self.parameter:
-            await self.parameter.close_client()
-            self.close()
+        try:
+            if self.parameter:
+                await self.parameter.close_client()
+                if not self.desktop_task:
+                    self.close()
+        finally:
+            await self.database.__aexit__(exc_type, exc_val, exc_tb)
 
     def __update_menu(self):
         options = {
@@ -117,7 +125,7 @@ class TikTokDownloader:
             (_("从剪贴板读取 Cookie (抖音)"), self.write_cookie),
             (_("从浏览器读取 Cookie (抖音)"), self.browser_cookie),
             (_("自动获取 Cookie (抖音，Playwright)"), self.auto_cookie_external),
-            (_("从 F:\\douyin-downloader 导入 Cookie (抖音)"), self.import_cookie_from_douyin_downloader),
+            (_("从本地文本文件导入 Cookie (抖音)"), self.import_douyin_cookie_file),
             (_("从剪贴板读取 Cookie (TikTok)"), self.write_cookie_tiktok),
             (_("从浏览器读取 Cookie (TikTok)"), self.browser_cookie_tiktok),
             (_("终端交互模式"), self.complete),
@@ -242,37 +250,21 @@ class TikTokDownloader:
     async def check_update(self):
         try:
             response = get(
-                RELEASES,
-                timeout=5,
-                follow_redirects=True,
+                f"{RELEASES}/latest", timeout=5, follow_redirects=True
             )
-            latest_major, latest_minor = map(
-                int, str(response.url).split("/")[-1].split(".", 1)
-            )
-            if latest_major > self.VERSION_MAJOR or latest_minor > self.VERSION_MINOR:
-                self.console.warning(
-                    _("检测到新版本: {major}.{minor}").format(
-                        major=latest_major, minor=latest_minor
-                    ),
-                )
-                self.console.print(RELEASES)
-            elif latest_minor == self.VERSION_MINOR and self.VERSION_BETA:
-                self.console.warning(
-                    _("当前版本为开发版, 可更新至正式版"),
-                )
-                self.console.print(RELEASES)
-            elif self.VERSION_BETA:
-                self.console.warning(
-                    _("当前已是最新开发版"),
-                )
-            else:
-                self.console.info(
-                    _("当前已是最新正式版"),
-                )
         except RequestError:
-            self.console.error(
-                _("检测新版本失败"),
-            )
+            self.console.error(_("检测新版本失败"))
+            return
+        tag = str(response.url).rsplit("/", 1)[-1]
+        match = fullmatch(r"v?(\d+)\.(\d+)(?:\.(\d+))?", tag)
+        if not response.is_success or match is None:
+            self.console.info(_("暂未找到可核对的 GitHub 正式版本"))
+            return
+        latest = tuple(int(i or 0) for i in match.groups())
+        if latest > (self.VERSION_MAJOR, self.VERSION_MINOR, self.VERSION_PATCH):
+            self.console.info(f"GitHub 现有新版本 {tag} · {RELEASES}")
+        else:
+            self.console.info(_("当前已是最新正式版"))
 
     async def main_menu(
         self,
@@ -351,161 +343,45 @@ class TikTokDownloader:
             await self.check_settings()
 
     async def auto_cookie_external(self):
-        """
-        调用根目录下的 cookie_extractor.py，通过 Playwright 自动获取抖音 Cookie，
-        并写入本项目的 settings.json，然后刷新当前参数。
-        """
-        from time import time
+        from cookie_extractor import login_from_terminal
 
-        # 记录本次执行前 cookies.txt 的时间，用于判断是否有新文件生成
-        # ``PROJECT_ROOT`` 指向 Volume 配置目录；脚本及 cookies.txt 位于项目目录。
-        project_directory = PROJECT_ROOT.parent
-        project_directory = PROJECT_ROOT.parent
-        cookie_file = project_directory.joinpath("cookies.txt")
-        script_file = project_directory.joinpath("cookie_extractor.py")
-        python_executable = str(Path(executable))
-        before_mtime = cookie_file.stat().st_mtime if cookie_file.is_file() else None
-        start_ts = time()
-
-        self.console.print(
-            _(
-                "将启动 Playwright 自动获取抖音 Cookie，"
-                "请按照弹出的终端/浏览器提示完成登录操作…"
-            )
-        )
-        try:
-            # 直接在当前虚拟环境中调用脚本
-            completed = run_subprocess(
-                [python_executable, str(script_file), "--auto"],
-                cwd=str(project_directory),
-                check=False,
-            )
-        except FileNotFoundError:
-            self.console.error(
-                _("未找到 python 命令，请确认已正确安装 Python 并配置环境变量。")
-            )
+        if not await login_from_terminal(self.settings, self.console.print):
             return False
-        except CalledProcessError as e:
-            self.console.error(
-                _("调用 cookie_extractor.py 失败，返回码: {code}").format(code=e.returncode)
-            )
-            return False
-
-        if completed.returncode != 0:
-            self.console.error(
-                _("调用 cookie_extractor.py 失败，返回码: {code}").format(
-                    code=completed.returncode
-                )
-            )
-            return False
-
-        # 自动读取 cookies.txt（该脚本在成功时会写入完整 Cookie 串）
-        if not cookie_file.is_file():
-            self.console.error(
-                _(
-                    "未在项目根目录找到 cookies.txt，"
-                    "可能未成功提取 Cookie，请检查 cookie_extractor.py 的输出。"
-                )
-            )
-            return False
-
-        # 如果文件的修改时间没有晚于本次调用开始时间，说明本次并未成功生成新的 Cookie
-        try:
-            mtime = cookie_file.stat().st_mtime
-        except OSError:
-            mtime = None
-        if not mtime or (before_mtime is not None and mtime <= before_mtime) or mtime <= start_ts:
-            self.console.error(
-                _(
-                    "本次执行未生成新的 cookies.txt，"
-                    "cookie_extractor.py 可能提取失败（如网络超时），"
-                    "原有 Cookie 将保持不变。"
-                )
-            )
-            return False
-
-        cookie_str = cookie_file.read_text(encoding="utf-8").strip()
-        if not cookie_str:
-            self.console.error(_("cookies.txt 为空，无法提取 Cookie。"))
-            return False
-
-        # 复用项目内的 Cookie 解析与保存逻辑
-        cookie_dict = self.cookie.extract(
-            cookie_str,
-            key="cookie",
-            platform=_("抖音"),
-        )
-        if not cookie_dict:
-            self.console.error(_("解析 Cookie 失败。"))
-            return False
-
-        self.console.print(_("已从 cookies.txt 成功导入抖音 Cookie。"))
-        # 刷新运行参数，使新 Cookie 立即生效
         if self.parameter is not None:
             await self.check_settings()
         return True
 
-    async def import_cookie_from_douyin_downloader(self):
-        """
-        从 F:\\douyin-downloader\\cookies.pkl 导入抖音 Cookie。
+    async def import_douyin_cookie_file(self):
+        """Load a text Cookie header and save it only after account verification."""
+        from src.interface.douyin_session import SessionState, verify_configured_session
 
-        前置条件：你已经在 F:\\douyin-downloader 项目中成功使用自动获取 Cookie，
-        并生成了 cookies.pkl 文件。
-        """
-        from pathlib import Path
-        import pickle
-
-        source_path = Path(r"F:\douyin-downloader\cookies.pkl")
-        if not source_path.is_file():
-            self.console.error(
-                _(
-                    "未在 F:\\douyin-downloader 目录下找到 cookies.pkl，"
-                    "请先在该项目中成功运行一次自动获取 Cookie。"
-                )
-            )
+        path = self.console.input(_("请输入本地 Cookie 文本文件的路径，回车取消：")).strip().strip('"')
+        if not path:
             return
         try:
-            data = pickle.loads(source_path.read_bytes())
-        except Exception as e:
-            self.console.error(
-                _("读取 F:\\douyin-downloader\\cookies.pkl 失败: {err}").format(err=e)
-            )
+            source = Path(path).expanduser()
+            if source.suffix.lower() != ".txt" or source.stat().st_size > 65536:
+                raise ValueError
+            cookie = source.read_text(encoding="utf-8-sig").strip()
+            if len(cookie.splitlines()) != 1:
+                raise ValueError
+            candidate = cookie_str_to_dict(cookie)
+        except (OSError, ValueError):
+            self.console.error(_("无法读取本地 Cookie 文本文件。"))
             return
-
-        cookies = data.get("cookies")
-        if not cookies or not isinstance(cookies, list):
-            self.console.error(_("cookies.pkl 中未找到有效的 cookies 列表。"))
+        current = self.settings.read()
+        proposed = current | {"cookie": candidate}
+        verified = await verify_configured_session(proposed)
+        if verified.state is not SessionState.VERIFIED:
+            self.console.warning(_("抖音会话未通过验证，已保留原配置。"))
             return
-
-        # 只提取域名包含 douyin.com 的 Cookie
-        cookie_items = []
-        for c in cookies:
-            try:
-                if "douyin.com" in (c.get("domain") or ""):
-                    name = c.get("name")
-                    value = c.get("value")
-                    if name and value is not None:
-                        cookie_items.append(f"{name}={value}")
-            except AttributeError:
-                continue
-
-        if not cookie_items:
-            self.console.error(_("cookies.pkl 中未找到 douyin.com 相关的 Cookie。"))
+        if self.settings.read() != current:
+            self.console.warning(_("配置已变更，请重新核验后导入。"))
             return
-
-        cookie_str = "; ".join(cookie_items)
-        cookie_dict = self.cookie.extract(
-            cookie_str,
-            key="cookie",
-            platform=_("抖音"),
-        )
-        if not cookie_dict:
-            self.console.error(_("解析从 F:\\douyin-downloader 导入的 Cookie 失败。"))
-            return
-
-        self.console.print(_("已从 F:\\douyin-downloader\\cookies.pkl 成功导入抖音 Cookie。"))
+        self.settings.update(proposed)
         if self.parameter is not None:
             await self.check_settings()
+
     # async def auto_cookie(self):
     #     self.console.error(
     #         _(
@@ -547,22 +423,26 @@ class TikTokDownloader:
         )
 
     async def check_settings(self, restart=True):
-        if restart:
+        if restart and self.parameter is not None:
             await self.parameter.close_client()
+        settings = self.settings.read()
+        if self.desktop_task:
+            # Each GUI API task uses the saved Douyin session in its own event loop.
+            settings = settings | {"tiktok_platform": False}
         self.parameter = Parameter(
             self.settings,
             self.cookie,
             logger=self.logger,
             console=self.console,
-            **self.settings.read(),
+            **settings,
             recorder=self.recorder,
         )
         MigrateFolder(self.parameter).compatible()
         self.parameter.set_headers_cookie()
-        self.restart_cycle_task(
-            restart,
-        )
-        # await self.parameter.update_params_offline()
+        if self.desktop_task:
+            await self.parameter.update_params_offline()
+        else:
+            self.restart_cycle_task(restart)
         if not restart:
             self.run_command = self.parameter.run_command.copy()
         self.parameter.CLEANER.set_rule(TEXT_REPLACEMENT, True)

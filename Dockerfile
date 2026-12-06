@@ -34,8 +34,10 @@ COPY --from=builder /install /usr/local
 COPY src /app/src
 COPY locale /app/locale
 COPY static /app/static
-COPY license /app/license
+COPY LICENSE NOTICE /app/
+COPY licenses /app/licenses
 COPY main.py /app/main.py
+COPY cookie_extractor.py /app/cookie_extractor.py
 
 # 暴露端口
 EXPOSE 5555

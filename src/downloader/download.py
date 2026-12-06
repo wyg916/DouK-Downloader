@@ -1,10 +1,13 @@
 from asyncio import Semaphore, gather
 from datetime import datetime
+from enum import Enum
 from pathlib import Path
+from re import fullmatch
 from shutil import move
 from time import time
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Callable, Union
+from urllib.parse import urlsplit
 
 from aiofiles import open
 from httpx import HTTPStatusError, RequestError, StreamError
@@ -31,6 +34,7 @@ from ..tools import (
     beautify_string,
     format_size,
 )
+from ..tools.http_privacy import redact_headers, scoped_headers
 from ..translation import _
 
 if TYPE_CHECKING:
@@ -39,6 +43,12 @@ if TYPE_CHECKING:
     from ..config import Parameter
 
 __all__ = ["Downloader"]
+
+
+class DownloadOutcome(Enum):
+    SAVED = "成功"
+    SKIPPED = "跳过"
+    FAILED = "失败"
 
 
 class Downloader:
@@ -157,13 +167,13 @@ class Downloader:
         type_: str,
         tiktok=False,
         **kwargs,
-    ) -> None:
+    ) -> dict[str, DownloadOutcome] | None:
         if not self.download or not data:
-            return
+            return {item["id"]: DownloadOutcome.SKIPPED for item in data} if type_ == "batch" else None
         self.log.info(_("开始下载作品文件"))
         match type_:
             case "batch":
-                await self.run_batch(data, tiktok, **kwargs)
+                return await self.run_batch(data, tiktok, **kwargs)
             case "detail":
                 await self.run_general(data, tiktok, **kwargs)
             case "music":
@@ -185,6 +195,7 @@ class Downloader:
         mix_title: str = "",
         collect_id: str = "",
         collect_name: str = "",
+        identify_works: bool = False,
     ):
         root = self.storage_folder(
             mode,
@@ -199,10 +210,11 @@ class Downloader:
                 collect_name,
             ),
         )
-        await self.batch_processing(
+        return await self.batch_processing(
             data,
             root,
             tiktok=tiktok,
+            identify_works=identify_works,
         )
 
     async def run_general(self, data: list[dict], tiktok: bool, **kwargs):
@@ -292,7 +304,7 @@ class Downloader:
             self.headers["User-Agent"],
         )
 
-    async def batch_processing(self, data: list[dict], root: Path, **kwargs):
+    async def batch_processing(self, data: list[dict], root: Path, *, identify_works=False, **kwargs):
         count = SimpleNamespace(
             downloaded_image=set(),
             skipped_image=set(),
@@ -302,12 +314,17 @@ class Downloader:
             skipped_live=set(),
         )
         tasks = []
-        for item in data:
+        work_tasks = {}
+        missing_media = set()
+        for original in data:
+            item = original.copy()
             item["desc"] = beautify_string(
                 item["desc"],
                 self.desc_length,
             )
             name = self.generate_detail_name(item)
+            if identify_works:
+                name = self.identifiable_name(name, item["id"])
             temp_root, actual_root = self.deal_folder_path(
                 root,
                 name,
@@ -321,7 +338,10 @@ class Downloader:
                 "temp_root": temp_root,
                 "actual_root": actual_root,
             }
+            first_task = len(tasks)
             if self.download_main_files:
+                if not item["downloads"]:
+                    missing_media.add(item["id"])
                 if (t := item["type"]) == _("图集"):
                     await self.download_image(
                         **params,
@@ -348,10 +368,24 @@ class Downloader:
                 type=_("音乐"),
             )
             self.download_cover(**params)
-        await self.downloader_chart(
+            work_tasks[item["id"]] = slice(first_task, len(tasks))
+        results = await self.downloader_chart(
             tasks, count, self.general_progress_object(), **kwargs
         )
         self.statistics_count(count)
+        outcomes = {}
+        for work_id, task_range in work_tasks.items():
+            work_results = results[task_range]
+            incomplete = any(not result for result in work_results) or (
+                DownloadOutcome.SKIPPED in work_results and True in work_results
+            )
+            if work_id in missing_media or incomplete:
+                outcomes[work_id] = DownloadOutcome.FAILED
+            elif any(result is True for result in work_results):
+                outcomes[work_id] = DownloadOutcome.SAVED
+            else:
+                outcomes[work_id] = DownloadOutcome.SKIPPED
+        return outcomes
 
     async def downloader_chart(
         self,
@@ -372,7 +406,7 @@ class Downloader:
                 )
                 for task in tasks
             ]
-            await gather(*tasks)
+            return await gather(*tasks)
 
     def deal_folder_path(
         self,
@@ -394,8 +428,72 @@ class Downloader:
     def is_exists(path: Path) -> bool:
         return path.exists()
 
+    @staticmethod
+    def is_complete_file(path: Path) -> bool:
+        """Return whether a target media file is present and non-empty.
+
+        Files are moved from the cache only after a successful stream.  A zero-byte
+        target is therefore never a valid reason to skip a later download.
+        """
+        try:
+            return path.is_file() and path.stat().st_size > 0
+        except OSError:
+            return False
+
+    def identifiable_name(self, name: str, work_id: str) -> str:
+        # The suffix remains visible even when the configured title gets truncated.
+        suffix = f"_{work_id}"
+        if name == work_id or name.endswith(suffix):
+            return name
+        prefix = name[: max(self.name_length - len(suffix), 0)].rstrip(" ._")
+        return prefix + suffix if prefix else work_id
+
+    def existing_image(self, path: Path) -> bool:
+        return any(
+            self.is_complete_file(path.with_suffix(f".{extension}"))
+            for extension in ("jpeg", "jpg", "png", "webp")
+        )
+
+    def remove_incomplete_file(self, path: Path) -> None:
+        """Remove an empty target left by an interrupted or external operation."""
+        if path.exists() and not self.is_complete_file(path):
+            try:
+                path.unlink()
+            except OSError as error:
+                self.log.warning(
+                    _("无法清理不完整文件 {path}: {error}").format(
+                        path=path.name,
+                        error=error,
+                    )
+                )
+            else:
+                self.log.warning(
+                    _("发现空文件 {path}，将重新下载").format(path=path.name)
+                )
+
+    async def reconcile_download_record(
+        self,
+        id_: str,
+        complete: bool,
+        type_: str,
+        name: str,
+    ) -> bool:
+        """Discard a historic record when the actual media set is incomplete."""
+        recorded = await self.is_downloaded(id_)
+        if recorded and not complete:
+            await self.recorder.delete_id(id_)
+            self.log.warning(
+                _(
+                    "【{type}】{name} 的历史下载记录与本地文件不一致，"
+                    "已清除记录并补齐缺失文件"
+                ).format(type=type_, name=name)
+            )
+        return recorded
+
     async def is_skip(self, id_: str, path: Path) -> bool:
-        return await self.is_downloaded(id_) or self.is_exists(path)
+        # Keep this compatibility helper file-based.  A database row can outlive
+        # a deleted or partially downloaded work and must never hide it.
+        return self.is_complete_file(path)
 
     async def download_image(
         self,
@@ -416,27 +514,35 @@ class Downloader:
                 )
             )
             return
+        targets = [
+            actual_root.with_name(f"{name}_{index}.{suffix}")
+            for index, _ in enumerate(item["downloads"], start=1)
+        ]
+        exists = self.existing_image if suffix == "jpeg" else self.is_complete_file
+        complete = all(exists(path) for path in targets)
+        await self.reconcile_download_record(id_, complete, type_, name)
+        if complete:
+            skipped.add(id_)
+            self.log.info(
+                _("【{type}】{name} 所有文件已完整存在，跳过下载").format(
+                    type=type_, name=name
+                )
+            )
+            return
         for index, img in enumerate(
             item["downloads"],
             start=1,
         ):
-            if await self.is_downloaded(id_):
-                skipped.add(id_)
+            p = actual_root.with_name(f"{name}_{index}.{suffix}")
+            if exists(p):
                 self.log.info(
-                    _("【{type}】{name} 存在下载记录，跳过下载").format(
-                        type=type_, name=name
-                    )
-                )
-                break
-            elif self.is_exists(p := actual_root.with_name(f"{name}_{index}.{suffix}")):
-                self.log.info(
-                    _("【{type}】{name}_{index} 文件已存在，跳过下载").format(
+                    _("【{type}】{name}_{index} 文件完整存在，保留该文件").format(
                         type=type_, name=name, index=index
                     )
                 )
                 self.log.info(f"文件路径: {p.resolve()}", False)
-                skipped.add(id_)
                 continue
+            self.remove_incomplete_file(p)
             tasks.append(
                 (
                     img,
@@ -445,7 +551,7 @@ class Downloader:
                     f"【{type_}】{name}_{index}",
                     id_,
                     suffix,
-                    id_,
+                    None,
                 )
             )
 
@@ -468,19 +574,24 @@ class Downloader:
                 )
             )
             return
-        p = actual_root.with_name(f"{name}.{suffix}")
-        downloaded = await self.is_downloaded(id_)
-        exists = self.is_exists(p)
-        if downloaded or exists:
-            message = (
-                _("【{type}】{name} 存在下载记录，跳过下载")
-                if downloaded
-                else _("【{type}】{name} 文件已存在，跳过下载")
+        targets = [
+            actual_root.with_name(f"{name}.{extension}")
+            for extension in (suffix, "mov")
+        ]
+        existing = next((path for path in targets if self.is_complete_file(path)), None)
+        await self.reconcile_download_record(id_, bool(existing), type_, name)
+        if existing:
+            self.log.info(
+                _("【{type}】{name} 文件完整存在，跳过下载").format(
+                    type=type_, name=name
+                )
             )
-            self.log.info(message.format(type=type_, name=name))
-            self.log.info(f"文件路径: {p.resolve()}", False)
+            self.log.info(f"文件路径: {existing.resolve()}", False)
             skipped.add(id_)
             return
+        for path in targets:
+            self.remove_incomplete_file(path)
+        p = actual_root.with_name(f"{name}.{suffix}")
         tasks.append(
             (
                 item["downloads"],
@@ -539,15 +650,9 @@ class Downloader:
         dynamic_suffix: str = "webp",
         **kwargs,
     ) -> None:
-        if all(
-            (
-                self.static_cover,
-                url := item["static_cover"],
-                not self.is_exists(
-                    p := actual_root.with_name(f"{name}.{static_suffix}")
-                ),
-            )
-        ):
+        p = actual_root.with_name(f"{name}.{static_suffix}")
+        if self.static_cover and (url := item["static_cover"]) and not self.existing_image(p):
+            self.remove_incomplete_file(p)
             tasks.append(
                 (
                     url,
@@ -605,12 +710,15 @@ class Downloader:
         tiktok=False,
         unknown_size=False,
         semaphore: Semaphore = None,
-    ) -> bool | None:
+    ) -> bool | DownloadOutcome | None:
         async with semaphore or self.semaphore:
             client = self.client_tiktok if tiktok else self.client
             headers = self.__adapter_headers(
                 headers,
                 tiktok,
+            )
+            headers = scoped_headers(
+                headers, url, "www.tiktok.com" if tiktok else "www.douyin.com"
             )
             self.__record_request_messages(
                 show,
@@ -631,11 +739,25 @@ class Downloader:
                     if response.status_code == 416:
                         raise CacheError(_("文件缓存异常，尝试重新下载"))
                     response.raise_for_status()
+                    mime = response.headers.get("Content-Type", "").partition(";")[0].strip().lower()
+                    if mime.startswith("text/") or mime in ("application/json", "application/xml"):
+                        self.log.warning(f"{show} 收到了非媒体响应")
+                        return False
+                    if position and response.status_code == 200:
+                        temp.unlink(missing_ok=True)
+                        position = 0
                     length, suffix = self._extract_content(
                         response.headers,
                         suffix,
                     )
-                    length += position
+                    if response.status_code == 206:
+                        span = fullmatch(r"bytes (\d+)-(\d+)/(\d+)", response.headers.get("Content-Range", ""))
+                        if not span:
+                            raise CacheError("媒体响应缺少有效的字节范围")
+                        start, end, total = map(int, span.groups())
+                        if start != position or not start <= end < total or (length and end - start + 1 != length):
+                            raise CacheError("媒体响应的字节范围与缓存不一致")
+                        length = total
                     self._record_response(
                         response,
                         show,
@@ -662,23 +784,20 @@ class Downloader:
                                 progress,
                             )
                         case 0:
-                            return True
+                            return DownloadOutcome.SKIPPED
                         case -1:
                             return False
                         case _:
                             raise DownloaderError
-            except RequestError as e:
-                self.log.warning(_("网络异常: {error_repr}").format(error_repr=repr(e)))
+            except RequestError:
+                self.log.warning(f"{show} 网络异常")
                 return False
             except HTTPStatusError as e:
-                self.log.warning(
-                    _("响应码异常: {error_repr}").format(error_repr=repr(e))
-                )
-                self.console.warning(
-                    _(
-                        "如果 TikTok 平台作品下载功能异常，请检查配置文件中 browser_info_tiktok 的 device_id 参数！"
-                    ),
-                )
+                self.log.warning(f"{show} 响应码异常：{e.response.status_code}")
+                if tiktok:
+                    self.console.warning(
+                        _("如果 TikTok 平台作品下载功能异常，请检查配置文件中 browser_info_tiktok 的 device_id 参数！"),
+                    )
                 return False
             except CacheError as e:
                 self.delete(temp)
@@ -688,10 +807,8 @@ class Downloader:
                 self.log.error(
                     _(
                         "下载文件时发生预期之外的错误，请向作者反馈，错误信息: {error}"
-                    ).format(error=repr(e)),
+                    ).format(error=type(e).__name__),
                 )
-                self.log.error(f"URL: {url}", False)
-                self.log.error(f"Headers: {headers}", False)
                 return False
 
     async def download_file(
@@ -730,6 +847,11 @@ class Downloader:
             if record_id:
                 await self.recorder.delete_id(record_id)
             return False
+        if not cache.is_file() or cache.stat().st_size <= 0 or (
+            content and cache.stat().st_size != content
+        ):
+            self.log.warning(f"{show} 文件大小不完整")
+            return False
         self.save_file(cache, actual)
         self.log.info(_("{show} 文件下载成功").format(show=show))
         self.log.info(f"文件路径 {actual.resolve()}", False)
@@ -744,10 +866,9 @@ class Downloader:
         url: str,
         headers: dict,
     ):
-        self.log.info(f"{show} URL: {url}", False)
-        # 请求头脱敏处理，不记录 Cookie
-        desensitize = {k: v for k, v in headers.items() if k != "Cookie"}
-        self.log.info(f"{show} Headers: {desensitize}", False)
+        target = urlsplit(url)
+        self.log.info(f"{show} URL: {target.scheme}://{target.hostname}", False)
+        self.log.info(f"{show} Headers: {redact_headers(headers)}", False)
 
     def __adapter_headers(
         self,
@@ -756,7 +877,7 @@ class Downloader:
         *args,
         **kwargs,
     ) -> dict:
-        return (headers or self.headers_tiktok if tiktok else self.headers).copy()
+        return (headers or (self.headers_tiktok if tiktok else self.headers)).copy()
 
     @staticmethod
     def add_count(show: str, id_: str, count: SimpleNamespace):
@@ -901,9 +1022,10 @@ class Downloader:
         show: str,
         length: int,
     ):
-        self.log.info(f"{show} Response URL: {response.url}", False)
+        target = urlsplit(str(response.url))
+        self.log.info(f"{show} Response URL: {target.scheme}://{target.hostname}", False)
         self.log.info(f"{show} Response Code: {response.status_code}", False)
-        self.log.info(f"{show} Response Headers: {response.headers}", False)
+        self.log.info(f"{show} Response Headers: {redact_headers(response.headers)}", False)
         self.log.info(
             f"{show} 文件大小 {format_size(length)}",
             False,

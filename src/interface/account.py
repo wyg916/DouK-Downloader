@@ -160,6 +160,14 @@ class Account(API):
         ):
             self.finished = True
 
+    async def request_post_page(self, page_cursor):
+        """Fetch one post page without collapsing errors into a terminal flag."""
+        self.cursor = page_cursor
+        self.set_referer(f"{self.domain}user/{self.sec_user_id}")
+        return await self.request_data(
+            self.post_api, params=self.generate_post_params(), finished=True
+        )
+
     def generate_params(
         self,
     ) -> dict:
@@ -194,6 +202,7 @@ class Account(API):
             "cut_version": "1",
             "count": self.count,
             "publish_video_strategy_type": "2",
+            "from_user_page": "1",
         }
 
     def check_type(self, tab: str, pages: int) -> tuple[str, bool, int]:

@@ -27,6 +27,7 @@ class OwnerUrl(BaseModel):
 
 
 class BrowserInfo(BaseModel):
+    impersonate: str = ""
     User_Agent: str = Field(
         default="",
         alias="User-Agent",
@@ -44,6 +45,7 @@ class BrowserInfo(BaseModel):
 
 
 class TikTokBrowserInfo(BaseModel):
+    impersonate: str = ""
     User_Agent: str = Field(
         "",
         alias="User-Agent",

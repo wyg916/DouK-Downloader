@@ -12,6 +12,7 @@ from ..custom import (
     DATA_HEADERS_TIKTOK,
     DOWNLOAD_HEADERS,
     DOWNLOAD_HEADERS_TIKTOK,
+    IMPERSONATE,
     PARAMS_HEADERS,
     PARAMS_HEADERS_TIKTOK,
     PROJECT_ROOT,
@@ -33,7 +34,14 @@ from ..interface import API, APITikTok
 from ..module import FFMPEG
 from ..record import BaseLogger, LoggerManager
 from ..storage import RecordManager
-from ..tools import Cleaner, DownloaderError, cookie_dict_to_str, create_client
+from ..tools import (
+    Cleaner,
+    DownloaderError,
+    cookie_dict_to_str,
+    cookie_str_to_dict,
+    create_api_client,
+    create_client,
+)
 from ..translation import _
 
 if TYPE_CHECKING:
@@ -123,9 +131,9 @@ class Parameter:
         self.ms_token = ""
         self.ms_token_tiktok = ""
 
-        self.headers = DATA_HEADERS
+        self.headers = DATA_HEADERS | {"x-tt-argus": "1"}
         self.headers_tiktok = DATA_HEADERS_TIKTOK
-        self.headers_download = DOWNLOAD_HEADERS
+        self.headers_download = DOWNLOAD_HEADERS.copy()
         self.headers_download_tiktok = DOWNLOAD_HEADERS_TIKTOK
         self.headers_params = PARAMS_HEADERS
         self.headers_params_tiktok = PARAMS_HEADERS_TIKTOK
@@ -191,6 +199,10 @@ class Parameter:
             browser_info_tiktok,
             {},
         )
+        self.impersonate = self.browser_info.get("impersonate", IMPERSONATE)
+        self.impersonate_tiktok = self.browser_info_tiktok.get(
+            "impersonate", IMPERSONATE
+        )
         self.__set_browser_info(self.browser_info)
         self.__set_browser_info_tiktok(self.browser_info_tiktok)
 
@@ -207,6 +219,16 @@ class Parameter:
         self.client_tiktok = create_client(
             timeout=self.timeout,
             proxy=self.proxy_tiktok,
+        )
+        self.api_client = create_api_client(
+            timeout=self.timeout,
+            proxy=self.proxy,
+            impersonate=self.impersonate,
+        )
+        self.api_client_tiktok = create_api_client(
+            timeout=self.timeout,
+            proxy=self.proxy_tiktok,
+            impersonate=self.impersonate_tiktok,
         )
 
         self.__generate_folders()
@@ -314,19 +336,11 @@ class Parameter:
         if isinstance(cookie, dict):
             for i in parameters:
                 if i:
-                    self.logger.info(
-                        f"参数: {i}",
-                        False,
-                    )
                     cookie |= i
             return None
         elif isinstance(cookie, str):
             for i in parameters:
                 if i:
-                    self.logger.info(
-                        f"参数: {i}",
-                        False,
-                    )
                     cookie += f"; {cookie_dict_to_str(i)}"
             return cookie
         raise DownloaderError
@@ -337,7 +351,6 @@ class Parameter:
             self.headers_params,
             proxy=self.proxy,
         ):
-            self.logger.info(f"抖音 {TtWid.NAME} 请求值: {tt_wid[TtWid.NAME]}", False)
             return tt_wid
         return {}
 
@@ -367,9 +380,6 @@ class Parameter:
             cookie=cookie,
             proxy=self.proxy_tiktok,
         ):
-            self.logger.info(
-                f"TikTok {TtWidTikTok.NAME} 请求值: {tt_wid[TtWidTikTok.NAME]}", False
-            )
             return tt_wid
         return {}
 
@@ -491,28 +501,16 @@ class Parameter:
                     proxy=proxy,
                 )
                 response.raise_for_status()
-                self.logger.info(
-                    _("{remark}代理 {proxy} 测试成功").format(
-                        remark=remark, proxy=proxy
-                    )
-                )
+                self.logger.info(_("{remark}代理测试成功").format(remark=remark))
                 return proxy
             except TimeoutException:
-                self.logger.warning(
-                    _("{remark}代理 {proxy} 测试超时").format(
-                        remark=remark, proxy=proxy
-                    )
-                )
+                self.logger.warning(_("{remark}代理测试超时").format(remark=remark))
                 return None
             except (
                 RequestError,
                 HTTPStatusError,
-            ) as e:
-                self.logger.warning(
-                    _("{remark}代理 {proxy} 测试失败：{error}").format(
-                        remark=remark, proxy=proxy, error=e
-                    ),
-                )
+            ):
+                self.logger.warning(_("{remark}代理测试失败").format(remark=remark))
                 return None
         return None
 
@@ -715,13 +713,10 @@ class Parameter:
     def set_headers_cookie(
         self,
     ) -> None:
-        if self.cookie_dict:
-            cookie = cookie_dict_to_str(self.cookie_dict)
+        cookie = self.douyin_cookie_header(self.cookie_dict or self.cookie_str)
+        if cookie:
             self.headers["Cookie"] = cookie
             self.headers_download["Cookie"] = cookie
-        elif self.cookie_str:
-            self.headers["Cookie"] = self.cookie_str
-            self.headers_download["Cookie"] = self.cookie_str
         if self.cookie_dict_tiktok:
             cookie = cookie_dict_to_str(self.cookie_dict_tiktok)
             self.headers_tiktok["Cookie"] = cookie
@@ -729,6 +724,12 @@ class Parameter:
         elif self.cookie_str_tiktok:
             self.headers_tiktok["Cookie"] = self.cookie_str_tiktok
             self.headers_download_tiktok["Cookie"] = self.cookie_str_tiktok
+
+    @staticmethod
+    def douyin_cookie_header(cookie: dict | str) -> str:
+        if isinstance(cookie, dict):
+            return cookie_dict_to_str(cookie)
+        return cookie if isinstance(cookie, str) else ""
 
     def set_download_headers(self) -> None:
         self.__update_download_headers()
@@ -770,19 +771,11 @@ class Parameter:
             # m,
             proxy=self.proxy,
         ):
-            self.logger.info(
-                f"抖音 MsToken 请求值: {d[MsToken.NAME]}",
-                False,
-            )
             return d
         else:
             ms_token = self.cookie_dict.get(MsToken.NAME) or self.get_cookie_value(
                 self.cookie_str,
                 MsToken.NAME,
-            )
-            self.logger.info(
-                f"抖音 MsToken 本地值: {ms_token}",
-                False,
             )
             return {MsToken.NAME: ms_token}
 
@@ -824,13 +817,16 @@ class Parameter:
     def set_uif_id(
         self,
     ) -> None:
-        if self.cookie_dict:
-            API.params["uifid"] = self.cookie_dict.get("UIFID", "")
-        elif self.cookie_str:
-            API.params["uifid"] = self.get_cookie_value(
-                self.cookie_str,
-                "UIFID",
-            )
+        cookie = self.cookie_dict or cookie_str_to_dict(self.cookie_str)
+        uifid = next(
+            (value for key, value in cookie.items() if key.lower() == "uifid"),
+            "",
+        )
+        API.params["uifid"] = uifid
+        if uifid:
+            self.headers["uifid"] = uifid
+        else:
+            self.headers.pop("uifid", None)
 
     @staticmethod
     def __generate_ffmpeg_object(ffmpeg_path: str) -> FFMPEG:
@@ -1000,6 +996,16 @@ class Parameter:
             timeout=self.timeout,
             proxy=self.proxy_tiktok,
         )
+        self.api_client = create_api_client(
+            timeout=self.timeout,
+            proxy=self.proxy,
+            impersonate=self.impersonate,
+        )
+        self.api_client_tiktok = create_api_client(
+            timeout=self.timeout,
+            proxy=self.proxy_tiktok,
+            impersonate=self.impersonate_tiktok,
+        )
 
     @staticmethod
     def merge_browser_info(
@@ -1009,6 +1015,10 @@ class Parameter:
         return browser_info | new_info
 
     def set_browser_info(self, browser_info: dict, browser_info_tiktok: dict):
+        self.impersonate = (browser_info or {}).get("impersonate", self.impersonate)
+        self.impersonate_tiktok = (browser_info_tiktok or {}).get(
+            "impersonate", self.impersonate_tiktok
+        )
         self.browser_info = self.merge_browser_info(
             self.browser_info,
             browser_info or {},
@@ -1027,6 +1037,8 @@ class Parameter:
     async def close_client(self) -> None:
         await self.client.aclose()
         await self.client_tiktok.aclose()
+        await self.api_client.close()
+        await self.api_client_tiktok.close()
 
     def __generate_folders(self):
         self.compatible()
@@ -1036,7 +1048,6 @@ class Parameter:
         self,
         info: dict[str, str],
     ) -> None:
-        self.logger.info(f"抖音浏览器信息: {info}", False)
         if ua := info.get(
             "User-Agent",
         ):
@@ -1076,7 +1087,6 @@ class Parameter:
         self,
         info: dict,
     ):
-        self.logger.info(f"TikTok 浏览器信息: {info}", False)
         if ua := info.get(
             "User-Agent",
         ):

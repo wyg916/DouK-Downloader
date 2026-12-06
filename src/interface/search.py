@@ -1,15 +1,24 @@
+from enum import Enum
 from json import dumps
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Union
 from urllib.parse import quote
 
 from src.interface.template import API
+from src.interface.douyin_session import LOGIN_REQUIRED
 from src.tools import DownloaderError
 from src.translation import _
 
 if TYPE_CHECKING:
     from src.config import Parameter
     from src.testers import Params
+
+
+class SearchIssue(Enum):
+    VERIFICATION = "抖音要求额外验证，请在抖音网页完成验证后重试。"
+    LOGIN = "抖音要求登录，更新抖音会话后可重新搜索。"
+    NETWORK = "搜索请求失败，请稍后重试。"
+    RESPONSE = "抖音返回了无法识别的搜索结果，请稍后重试。"
 
 
 class Search(API):
@@ -173,6 +182,7 @@ class Search(API):
             self.generate_search_filter_value() if channel == 2 else None
         )
         self.search_id = None
+        self.issue = None
         self.params_func = {
             0: self._generate_params_general,
             1: self._generate_params_video,
@@ -183,9 +193,7 @@ class Search(API):
     async def run(self, single_page=False, *args, **kwargs):
         if not self.api:
             raise DownloaderError
-        self.set_referer(
-            f"{self.domain}root/search/{quote(self.keyword)}?type={self.type}"
-        )
+        self.set_referer(f"{self.domain}search/{quote(self.keyword)}?type={self.type}")
         match single_page:
             case True:
                 await self.run_single(
@@ -204,6 +212,12 @@ class Search(API):
             case _:
                 raise DownloaderError
         return self.response
+
+    async def request_data(self, *args, **kwargs):
+        data = await super().request_data(*args, **kwargs)
+        if not data:
+            self.issue = SearchIssue.NETWORK
+        return data
 
     def generate_filter_selected(
         self,
@@ -364,32 +378,45 @@ class Search(API):
         *args,
         **kwargs,
     ):
-        try:
-            if not isinstance(d := data_dict[data_key], list):
-                self.log.warning(error_text)
-                self.finished = True
-            elif len(d) == 0:
-                if not self.response:
-                    self.response.append([])
-                self.finished = True
-            else:
-                self.offset = data_dict[cursor]
-                self.search_id = data_dict["log_pb"]["impr_id"]
-                match self.type:
-                    case "general" | "video" | "user":
-                        self.append_response(d)
-                    case "live":
-                        self.append_response_video(
-                            d,
-                            "lives",
-                        )
-                    case _:
-                        raise DownloaderError
-                self.finished = not data_dict[has_more]
-        except KeyError:
-            self.log.error(
-                _("数据解析失败，请告知作者处理: {data}").format(data=data_dict)
-            )
+        if not isinstance(data_dict, dict):
+            self.issue = SearchIssue.RESPONSE
+            self.finished = True
+            return
+        status = data_dict.get("status_code")
+        nil = data_dict.get("search_nil_info")
+        if isinstance(nil, dict) and nil.get("search_nil_type") == "verify_check":
+            self.issue = SearchIssue.VERIFICATION
+        elif type(status) is int and status in LOGIN_REQUIRED:
+            self.issue = SearchIssue.LOGIN
+        elif status != 0 or not isinstance(data_dict.get(data_key), list):
+            self.issue = SearchIssue.RESPONSE
+        if self.issue is not None:
+            self.finished = True
+            return
+        records = data_dict[data_key]
+        if not records:
+            if not self.response:
+                self.response.append([])
+            self.finished = True
+            return
+        if self.type == "live":
+            self.append_response_video(records, "lives")
+        else:
+            self.append_response(records)
+
+        more = data_dict.get(has_more)
+        next_offset = data_dict.get(cursor)
+        if more in (0, False):
+            self.finished = True
+        elif (
+            more in (1, True)
+            and next_offset is not None
+            and str(next_offset) != str(self.offset)
+        ):
+            self.offset = next_offset
+            self.search_id = (data_dict.get("log_pb") or {}).get("impr_id")
+        else:
+            self.issue = SearchIssue.RESPONSE
             self.finished = True
 
     def append_response_video(
